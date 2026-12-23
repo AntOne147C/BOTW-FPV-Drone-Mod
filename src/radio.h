@@ -26,7 +26,7 @@ bool gamePad(uint16_t vendor);
 
 struct RadioMap {
     enum Stick { Throttle, Yaw, Pitch, Roll, kSticks };
-    enum Action { Launch, Mode, Recover, View, kActions };
+    enum Action { Launch, Mode, Recover, View, RoundBomb, CubeBomb, TiltUp, TiltDown, Record, Laser, kActions }; // saved in this order
     struct Axis {
         int index = -1;
         float low = -1, centre = 0, high = 1;
@@ -44,6 +44,9 @@ struct RadioMap {
     Switch switches[kActions];
 
     static RadioMap usual();
+    // What the buttons of the DJI RC 3 do when nothing else was chosen: ARM (start/stop) launches and lands, the left
+    // switch tilts the camera...
+    void useDjiButtons(uint16_t vendor, uint16_t product);
     bool complete() const;
     Sticks read(const RadioState& s) const;
     // Unknown or damaged lines are ignored. False when a stick is missing.
@@ -54,7 +57,7 @@ struct RadioMap {
 // Learns which axis is which by asking to move them one by one.
 class RadioSetup {
 public:
-    enum class Step { Range, Throttle, Yaw, Pitch, Roll, Launch, Mode, Recover, View, Done };
+    enum class Step { Range, Throttle, Yaw, Pitch, Roll, Launch, Mode, Recover, View, RoundBomb, CubeBomb, TiltUp, TiltDown, Record, Laser, Done };
 
     void begin();
     void update(const RadioState& s, float dt);
@@ -67,6 +70,7 @@ public:
 private:
     void next();
     bool taken(int axis) const;
+    bool otherEnd(int axis, float value) const;
 
     Step m_step = Step::Range;
     RadioMap m_map;
@@ -76,6 +80,7 @@ private:
     float m_still = 0;  // seconds without movement
     int m_found = -1;   // axis or 100 + button being watched
     float m_peak = 0, m_time = 0;
+    float m_middle = 0; // where the switch for the tilt was before going up
 };
 
 // Turns switches into what the pilot wants. A switch gives a state, a button swaps it.
@@ -86,10 +91,12 @@ public:
     // The next update only looks where the switches are.
     void forget() { m_known = false; }
     Wish wish(RadioMap::Action a) const { return m_wish[a]; }
+    // Still on, since it was seen being pressed or flipped
+    bool held(RadioMap::Action a) const { return m_held[a]; }
 
 private:
     bool m_known = false;
-    bool m_on[RadioMap::kActions] = {};
+    bool m_on[RadioMap::kActions] = {}, m_held[RadioMap::kActions] = {};
     Wish m_wish[RadioMap::kActions] = {};
 };
 

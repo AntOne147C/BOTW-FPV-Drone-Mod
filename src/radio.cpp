@@ -76,6 +76,24 @@ RadioMap RadioMap::usual() {
     return map;
 }
 
+void RadioMap::useDjiButtons(uint16_t vendor, uint16_t product) {
+    if (vendor != kDji || product != 0x1021) {
+        return;
+    }
+    // Counted from 0. The left switch has three positions: up, middle (no button) and down.
+    constexpr struct { Action action; int button; } kButtons[] = {
+        { Launch, 3 },                   // ARM, top right
+        { TiltUp, 7 }, { TiltDown, 6 },  // left switch
+        { RoundBomb, 0 },                // C1
+        { CubeBomb, 1 },                 // at the back, bottom right
+        { Recover, 2 } };                // top left
+    for (const auto& usual : kButtons) {
+        if (!switches[usual.action].used() && std::none_of(switches, switches + kActions, [&](const Switch& s) { return s.button == usual.button; })) {
+            switches[usual.action].button = usual.button;
+        }
+    }
+}
+
 bool RadioMap::complete() const {
     return std::all_of(sticks, sticks + kSticks, [](const Axis& a) {
         return a.index >= 0 && a.index < RadioState::kAxes && a.low < a.centre - 0.1f && a.high > a.centre + 0.1f;
@@ -149,6 +167,12 @@ bool RadioSetup::taken(int axis) const {
         || std::any_of(m_map.switches, m_map.switches + RadioMap::kActions, [&](const auto& s) { return s.axis == axis; });
 }
 
+// Both ends of one switch may tilt the camera, one way each.
+bool RadioSetup::otherEnd(int axis, float value) const {
+    const RadioMap::Switch& up = m_map.switches[RadioMap::TiltUp];
+    return m_step == Step::TiltDown && up.axis == axis && (up.above ? m_middle - value : value - m_middle) > 0.4f;
+}
+
 void RadioSetup::next() {
     m_step = static_cast<Step>(static_cast<int>(m_step) + 1);
     m_started = false;
@@ -215,7 +239,7 @@ void RadioSetup::update(const RadioState& s, float dt) {
             if (fresh >> i & 1 && !used) m_found = 100 + i;
         }
         for (int i = 0; i < RadioState::kAxes && m_found < 0; ++i) {
-            if ((s.present >> i & 1) && !taken(i) && std::fabs(s.axes[i] - m_start.axes[i]) > 0.5f) m_found = i;
+            if ((s.present >> i & 1) && ((!taken(i) && std::fabs(s.axes[i] - m_start.axes[i]) > 0.5f) || otherEnd(i, s.axes[i]))) m_found = i;
         }
         m_start.buttons &= ~gone; // released since: may be pressed again
         m_time = 0;
@@ -231,9 +255,11 @@ void RadioSetup::update(const RadioState& s, float dt) {
         if (m_found >= 100) {
             w.button = m_found - 100;
         } else {
+            const float from = taken(m_found) ? m_middle : m_start.axes[m_found];
+            if (m_step == Step::TiltUp) m_middle = from;
             w.axis = m_found;
-            w.threshold = (m_start.axes[m_found] + m_peak) / 2;
-            w.above = m_peak > m_start.axes[m_found];
+            w.threshold = (from + m_peak) / 2;
+            w.above = m_peak > from;
         }
         w.stays = w.on(s);
         next();
@@ -245,6 +271,7 @@ void RadioActions::update(const RadioMap& map, const RadioState& s) {
         const RadioMap::Switch& w = map.switches[i];
         const bool on = s.connected && w.on(s);
         m_wish[i] = !m_known || !s.connected || on == m_on[i] ? Wish::None : w.stays ? (on ? Wish::On : Wish::Off) : on ? Wish::Swap : Wish::None;
+        m_held[i] = on && (m_held[i] || (m_known && !m_on[i]));
         m_on[i] = on;
     }
     m_known = s.connected;

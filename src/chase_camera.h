@@ -5,12 +5,13 @@
 #include "drone_model.h"
 
 // Follows the drone from behind, for the third-person view. It turns with the drone's heading but
-// never flips with it, and comes closer when something stands in between.
+// never flips with it, and comes closer when something stands in between. Never very close:
+// the game draws nothing closer than 1 m.
 class ChaseCamera {
 public:
     void reset(const DronePose& drone) {
         m_ahead = flat(drone.fwd, { 0, 0, -1 });
-        m_stretch = 0;
+        m_stretch = m_pitch = 0;
         m_free = 1;
         m_lag = {};
     }
@@ -23,17 +24,24 @@ public:
             const Vec3 target = flat(pose.fwd, m_ahead);
             const float angle = std::atan2(cross(m_ahead, target).y, dot(m_ahead, target));
             m_ahead = flat(rotate(m_ahead, { 0, 1, 0 }, angle * (1 - std::exp(-dt / 0.16f))), m_ahead);
+            // One that shoots is followed where it aims, up and down too.
+            const float aim = drone.frame().laser ? std::clamp(std::asin(std::clamp(drone.cameraPose().fwd.y, -1.0f, 1.0f)), -1.2f, 0.5f) : 0.0f;
+            m_pitch += (aim - m_pitch) * (1 - std::exp(-dt / 0.16f));
         }
         const float share = std::min(1.0f, length(drone.velocity()) / std::max(1.0f, drone.frame().topSpeed));
         m_stretch += (share - m_stretch) * (1 - std::exp(-dt / 0.35f));
         m_reach = meshOf(modelOf(drone)).reach;
         // Sudden moves show: the camera needs a moment to follow.
-        const Vec3 wanted = drone.velocity() * (-0.012f * std::min(1.0f, m_reach / 0.18f));
+        m_unit = 0.25f + m_reach * 1.1f;
+        const Vec3 wanted = drone.velocity() * (-0.02f * std::min(1.5f, m_unit / 0.45f));
         m_lag = m_lag + (wanted - m_lag) * (1 - std::exp(-dt / 0.12f));
-        const float limit = m_reach * 1.2f;
+        const float limit = m_unit * 1.2f;
         if (length(m_lag) > limit) m_lag = normalize(m_lag) * limit;
         m_drone = pose.pos;
-        m_offset = m_ahead * (-m_reach * (4.5f + 2.0f * m_stretch)) + Vec3{ 0, m_reach * 1.65f, 0 } + m_lag;
+        const Vec3 right = normalize(cross(m_ahead, { 0, 1, 0 }));
+        m_look = rotate(m_ahead, right, m_pitch);
+        m_above = cross(right, m_look);
+        m_offset = m_look * (-m_unit * (4.5f + 2.0f * m_stretch)) + m_above * (m_unit * 1.5f) + m_lag;
         m_dt = dt;
     }
     // A bit longer than needed, so that the camera doesn't touch the wall.
@@ -47,7 +55,7 @@ public:
 
     DronePose pose() const {
         const Vec3 pos = m_drone + m_offset * m_free;
-        return DronePose::lookingAt(pos, m_drone + m_ahead * (m_reach * 3) + Vec3{ 0, m_reach * 0.9f, 0 });
+        return DronePose::lookingAt(pos, m_drone + m_look * (m_unit * 3) + m_above * (m_unit * 0.8f));
     }
 
 private:
@@ -57,5 +65,6 @@ private:
 
     Vec3 m_ahead{ 0, 0, -1 };
     Vec3 m_drone, m_offset{ 0, 0.3f, 1 }, m_lag;
-    float m_reach = 0.18f, m_stretch = 0, m_free = 1, m_dt = 0;
+    float m_reach = 0.18f, m_unit = 0.45f, m_stretch = 0, m_free = 1, m_dt = 0, m_pitch = 0;
+    Vec3 m_look{ 0, 0, -1 }, m_above{ 0, 1, 0 };
 };

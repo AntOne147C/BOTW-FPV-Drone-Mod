@@ -40,6 +40,23 @@ struct Ray {
     Vec3 delta;
 };
 
+class Drone;
+
+struct Motion {
+    Vec3 fwd{ 0, 0, -1 }, up{ 0, 1, 0 };
+    Vec3 vel;
+    Vec3 spin;        // rad/s, around the axes of the world
+    float motors = 0; // 0..1
+};
+
+// Another way to fly than the simple model of Drone
+class Pilot {
+public:
+    virtual ~Pilot() = default;
+    // One frame in open air, starting from `motion`. False when it can't: the simple model does it.
+    virtual bool step(const Drone& drone, const Sticks& sticks, float dt, Motion& motion) = 0;
+};
+
 class Drone {
 public:
     void choose(Model model) { m_frame = &airframeOf(model); }
@@ -70,6 +87,8 @@ public:
     float speed = 1.0f;       // player's choice: 2 = flies twice as fast, same handling
     bool realistic = false;   // crashes make it tumble and fall, instead of a clean bounce
     Air air;
+    Pilot* pilot = nullptr;   // not for a drone that flies itself, nor while tumbling
+    bool piloted() const { return m_piloted; } // it flew the last step
 
     const DronePose& pose() const { return m_pose; }
     DronePose cameraPose() const;
@@ -80,12 +99,14 @@ public:
     float control() const;
     float stunned() const { return m_stunned; } // seconds until it is back in control
     float motors() const { return m_motors; } // 0..1, rotor speed
+    Vec3 spin() const; // rad/s
 
 private:
     enum class Phase { Sweep, NormalU, NormalV, Probe, Done };
     static constexpr int kSweepRays = 5;
 
     void integrate(const Sticks& sticks, float dt);
+    bool letPilotFly(const Sticks& sticks, float dt);
     Vec3 airResistance() const;
     float thrustPerPower() const;
     void startSweep();
@@ -93,7 +114,6 @@ private:
     void resolveSweep(Vec3 normal);
     void applyContact(Vec3 normal, bool bounce);
     void crash(Vec3 normal, bool bounce);
-    Vec3 spin() const;
     void setSpin(Vec3 spin, float fastest);
     Vec3 sweepOffset(int index) const;
 
@@ -102,6 +122,7 @@ private:
     Vec3 m_vel;
     float m_motors = 0;                                    // 0..1, rotor speed
     float m_ratePitch = 0, m_rateRoll = 0, m_rateYaw = 0;  // rad/s: nose up, roll right, turn right
+    bool m_piloted = false;
     float m_stunned = 0;                                   // seconds of degraded control after a crash
 
     Phase m_phase = Phase::Done;

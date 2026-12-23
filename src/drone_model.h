@@ -15,6 +15,7 @@ struct Mesh {
         Vec3 color;      // 0..1
         float alpha = 1; // below 1 for what spins too fast to be seen
         float shine = 0;
+        float glow = 0; // light of its own, 1 = its full color in the dark
     };
     struct Prop {
         Vec3 centre;

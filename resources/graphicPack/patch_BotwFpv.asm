@@ -30,6 +30,11 @@ fpvAimPoint:
 .float 0,0,0
 fpvAimVel:
 .float 0,0,0
+; Where the game's maps believe Link is, and which way he looks. Must stay right after fpvAimVel.
+fpvMapPoint:
+.float 0,0,0
+fpvMapAhead:
+.float 0,0,0
 
 
 ; ==================================================================================
@@ -525,6 +530,7 @@ bne fpvReturnDefaultCamera
 
 fpvReturnLayerCamera:
 lwz r0, 0x48(r3)
+mr r11, r3 ; for the DLL
 lis r3, sDefaultCameraMatrix@ha
 addi r3, r3, sDefaultCameraMatrix@l
 cmpwi r0, 0
@@ -663,6 +669,28 @@ bctr
 0x02E17764 = ba fpvPlateauFlag
 0x02E17768 = PlateauFlag_Continue:
 
+; Before the paraglider, Link must stay in a rectangle around the plateau (x -1600 to -350, z 1400 to 2400).
+; Outside, the game stops him for good until it has brought him back, one heart less. Not in flight.
+fpvPlateauEdge:
+lis r12, fpvBlockEvents@ha
+lwz r12, fpvBlockEvents@l(r12)
+cmpwi r12, 1
+beq fpvPlateauEdge_Inside
+lis r4, 0x101E ; replaced instruction
+lis r12, PlateauEdge_Outside@ha
+addi r12, r12, PlateauEdge_Outside@l
+mtctr r12
+bctr
+fpvPlateauEdge_Inside:
+lis r12, PlateauEdge_Inside@ha
+addi r12, r12, PlateauEdge_Inside@l
+mtctr r12
+bctr
+
+0x02D16F34 = ba fpvPlateauEdge
+0x02D16F38 = PlateauEdge_Outside:
+0x02D17010 = PlateauEdge_Inside:
+
 ; "Has Link fallen out of the world?" (player state PlayerHellStartWait). Outside the Great Plateau the
 ; game says yes, takes a heart and moves him. It does not test the flag above, so answer no in flight.
 fpvVoidFall:
@@ -703,3 +731,354 @@ bctr
 0x02D20840 = ba fpvVoidMessage
 0x02D20844 = VoidMessage_Continue:
 0x02D2087C = VoidMessage_Done:
+
+; ==================================================================================
+; What the screen shows during a flight.
+
+; The prompts for the buttons (Take, Climb, Talk...) are asked for again at every frame: refuse them.
+; r3 = their screen, r4 = which one
+fpvPrompt:
+lis r12, fpvBlockEvents@ha
+lwz r12, fpvBlockEvents@l(r12)
+cmpwi r12, 1
+bne fpvPrompt_Original
+li r3, 0
+blr
+fpvPrompt_Original:
+mflr r0 ; replaced instruction
+lis r12, Prompt_ask_Continue@ha
+addi r12, r12, Prompt_ask_Continue@l
+mtctr r12
+bctr
+
+0x02F93A0C = ba fpvPrompt
+0x02F93A10 = Prompt_ask_Continue:
+
+; The maps read where Link is, and which way he looks, from the same object (+0x58 and +0x64): give them another
+; one, made so that the drone is there. r11, r3 and the numbers must be kept.
+fpvMapPlace:
+lis r12, fpvBlockEvents@ha
+lwz r12, fpvBlockEvents@l(r12)
+cmpwi r12, 1
+lis r12, sPlayerPlace@ha
+lwz r12, sPlayerPlace@l(r12) ; replaced instruction
+bnelr
+lis r12, fpvMapPoint@ha
+addi r12, r12, fpvMapPoint@l
+subi r12, r12, 0x58
+blr
+
+0x03078EDC = bla fpvMapPlace
+0x03078F2C = bla fpvMapPlace
+0x1046BDD8 = sPlayerPlace:
+
+
+; ==================================================================================
+; Sheikah bombs dropped from the drone, and the beam of the Guardians it shoots. Runs where Link's own handling of the bombs does, then goes on with it.
+; The DLL says what to do, one thing at a time, until it answers 0. r3 = Link
+
+FPV_BOMB_DROP = 1
+FPV_BOMB_DETONATE = 2
+FPV_BOMB_THROW = 3
+FPV_BOMB_BEAM = 4
+FPV_BOMB_READ = 5              ; a file of the game, for the sounds of the laser
+
+; Room to read it, far behind the code of the graphic packs. The DLL has the same numbers.
+FPV_FILE = 0x01BF0000
+FpvFileResult = 0x00
+FpvFileHandle = 0x04
+FpvFileStep = 0x08             ; 1 = open, 2 = read, 3 = close
+FpvFilePath = 0x40
+FpvFileMode = 0xC0
+FpvFileClient = 0x100
+FpvFileBlock = 0x1800
+FpvFileData = 0x4000
+FPV_FILE_PART = 0x7FC0
+
+FpvBomb = 0x20
+FpvBombThere = FpvBomb + 0x00  ; of the round one, then of the cube
+FpvBombWait = FpvBomb + 0x08   ; recharging, same order
+FpvBombSlot = FpvBomb + 0x10
+FpvBombActor = FpvBomb + 0x14  ; just made
+FpvBombBody = FpvBomb + 0x18
+FpvBombSpeed = FpvBomb + 0x1C
+FpvBombMtx = FpvBomb + 0x28
+FpvBeamActor = FpvBomb + 0x58  ; just made
+FpvBeamInfo = 0x80             ; what the game wants to know to make an actor
+FpvBeamKey = 0x150
+FpvBeamAccess = 0x15C          ; the game's way to hold on to it
+
+fpvBeamName:
+.string "GuardianBeam"
+.align 4
+
+fpvBombs:
+stwu r1, -0x170(r1)
+mflr r0
+stw r0, 0x174(r1)
+stw r3, 0x10(r1)
+stw r31, 0x14(r1)
+li r0, 0
+stw r0, FpvBombActor(r1)
+stw r0, FpvBeamActor(r1)
+lis r12, fpvBlockEvents@ha
+lwz r12, fpvBlockEvents@l(r12)
+cmpwi r12, 1
+bne fpvBombs_Done
+
+fpvBombs_Loop:
+lis r31, sWeaponMgr@ha
+lwz r31, sWeaponMgr@l(r31)
+cmpwi r31, 0
+beq fpvBombs_Done
+mr r3, r31
+li r4, 0
+bl Bomb_exists
+stw r3, FpvBombThere(r1)
+mr r3, r31
+li r4, 1
+bl Bomb_exists
+stw r3, FpvBombThere + 4(r1)
+mr r3, r31
+li r4, 0
+bl Bomb_isRecharging
+stw r3, FpvBombWait(r1)
+mr r3, r31
+li r4, 1
+bl Bomb_isRecharging
+stw r3, FpvBombWait + 4(r1)
+
+addi r3, r1, FpvBomb
+bla import.coreinit.hook_FpvBombs
+cmpwi r3, FPV_BOMB_DROP
+beq fpvBombs_Drop
+cmpwi r3, FPV_BOMB_DETONATE
+beq fpvBombs_Detonate
+cmpwi r3, FPV_BOMB_BEAM
+beq fpvBombs_Beam
+cmpwi r3, FPV_BOMB_READ
+beq fpvBombs_Read
+cmpwi r3, FPV_BOMB_THROW
+bne fpvBombs_Done
+
+lwz r3, FpvBombBody(r1)
+addi r4, r1, FpvBombSpeed
+bl RigidBody_setLinearVelocity
+b fpvBombs_Loop
+
+fpvBombs_Drop:
+mr r3, r31
+lwz r4, FpvBombSlot(r1)
+addi r5, r1, FpvBombMtx
+mr r6, r4
+li r7, 0 ; not in Link's hands
+bl Bomb_create
+stw r3, FpvBombActor(r1)
+b fpvBombs_Loop
+
+fpvBombs_Detonate:
+mr r3, r31
+lwz r4, FpvBombSlot(r1)
+bl Bomb_isDetonating
+cmpwi r3, 0
+bne fpvBombs_Loop
+mr r3, r31
+lwz r4, FpvBombSlot(r1)
+bl Bomb_detonate
+b fpvBombs_Loop
+
+fpvBombs_Read:
+lis r31, FPV_FILE@h
+lwz r0, FpvFileStep(r31)
+cmpwi r0, 2
+beq fpvBombs_ReadPart
+cmpwi r0, 3
+beq fpvBombs_ReadClose
+addi r3, r31, FpvFileClient
+li r4, 0
+bla import.coreinit.FSAddClient
+addi r3, r31, FpvFileBlock
+bla import.coreinit.FSInitCmdBlock
+addi r3, r31, FpvFileClient
+addi r4, r31, FpvFileBlock
+addi r5, r31, FpvFilePath
+addi r6, r31, FpvFileMode
+addi r7, r31, FpvFileHandle
+li r8, -1
+bla import.coreinit.FSOpenFile
+stw r3, FpvFileResult(r31)
+b fpvBombs_Loop
+
+fpvBombs_ReadPart:
+addi r3, r31, FpvFileClient
+addi r4, r31, FpvFileBlock
+addi r5, r31, FpvFileData
+li r6, 1
+li r7, FPV_FILE_PART
+lwz r8, FpvFileHandle(r31)
+li r9, 0
+li r10, -1
+bla import.coreinit.FSReadFile
+stw r3, FpvFileResult(r31)
+b fpvBombs_Loop
+
+fpvBombs_ReadClose:
+lwz r5, FpvFileHandle(r31)
+cmpwi r5, 0
+beq fpvBombs_ReadEnd
+addi r3, r31, FpvFileClient
+addi r4, r31, FpvFileBlock
+li r6, -1
+bla import.coreinit.FSCloseFile
+fpvBombs_ReadEnd:
+addi r3, r31, FpvFileClient
+li r4, -1
+bla import.coreinit.FSDelClient
+b fpvBombs_Loop
+
+; Flies by itself along the third axis of its matrix. Link is its owner: it does not hit him.
+fpvBombs_Beam:
+li r0, 0
+stw r0, FpvBeamInfo(r1)
+lis r12, ActorInfo_vtable@ha
+addi r12, r12, ActorInfo_vtable@l
+stw r12, FpvBeamInfo + 0xC8(r1)
+addi r3, r1, FpvBeamInfo + 4
+bl ActorInfo_init
+lis r12, ActorInfo_matrixKey@ha
+addi r12, r12, ActorInfo_matrixKey@l
+stw r12, FpvBeamKey(r1)
+lis r12, SafeString_vtable@ha
+addi r12, r12, SafeString_vtable@l
+stw r12, FpvBeamKey + 4(r1)
+addi r3, r1, FpvBeamInfo + 4
+addi r4, r1, FpvBombMtx
+addi r5, r1, FpvBeamKey
+li r6, 0x30
+li r7, 7
+bl ActorInfo_add
+lis r12, sActorMgr@ha
+lwz r3, sActorMgr@l(r12)
+lis r12, fpvBeamName@ha
+addi r4, r12, fpvBeamName@l
+lis r12, sActorHeaps@ha
+lwz r12, sActorHeaps@l(r12)
+lwz r5, 0x10(r12)
+addi r6, r1, FpvBeamInfo
+li r7, 1
+li r8, 0
+bl Actor_create
+stw r3, FpvBeamActor(r1)
+cmpwi r3, 0
+beq fpvBombs_Loop
+lwz r4, 0x10(r1)
+bl Actor_setOwner
+li r0, 0 ; made asleep: wake it up
+stb r0, FpvBeamAccess(r1)
+stw r0, FpvBeamAccess + 4(r1)
+stb r0, FpvBeamAccess + 8(r1)
+addi r3, r1, FpvBeamAccess
+lwz r4, FpvBeamActor(r1)
+bl ActorAccess_take
+addi r3, r1, FpvBeamAccess
+addi r4, r1, FpvBombMtx
+li r5, 0
+li r6, 0
+li r7, 0
+li r8, 0
+li r9, 0
+li r10, -1
+bl ActorAccess_wake
+addi r3, r1, FpvBeamAccess
+li r4, 2
+bl ActorAccess_release
+b fpvBombs_Loop
+
+fpvBombs_Done:
+lwz r3, 0x10(r1)
+lwz r31, 0x14(r1)
+lwz r0, 0x174(r1)
+mtlr r0
+addi r1, r1, 0x170
+lis r12, Player_handleBombs@ha ; replaced call
+addi r12, r12, Player_handleBombs@l
+mtctr r12
+bctr
+
+0x02D16538 = bla fpvBombs
+
+0x10463798 = sWeaponMgr:
+0x02D9984C = Player_handleBombs:
+0x02A2C538 = Bomb_create:
+0x02A2C540 = Bomb_detonate:
+0x02A2C600 = Bomb_exists:
+0x02A2C680 = Bomb_isDetonating:
+0x02A2CB18 = Bomb_isRecharging:
+0x03489708 = RigidBody_setLinearVelocity:
+0x1047C2B8 = sActorMgr:
+0x10463F6C = sActorHeaps:
+0x101AB5A4 = ActorInfo_vtable:
+0x101AB674 = ActorInfo_matrixKey:
+0x10263910 = SafeString_vtable:
+0x031F9818 = ActorInfo_init:
+0x031F9870 = ActorInfo_add:
+0x037B5CB8 = Actor_create:
+0x02002B4C = Actor_setOwner:
+0x031F9DC0 = ActorAccess_take:
+0x030E0E24 = ActorAccess_wake:
+0x031F9D70 = ActorAccess_release:
+
+; A bomb too far from Link vanishes. "How far is it?": right next to him, during a flight.
+fpvBombDistance:
+lis r12, fpvBlockEvents@ha
+lwz r12, fpvBlockEvents@l(r12)
+cmpwi r12, 1
+bne fpvBombDistance_Original
+lis r12, const_0@ha
+lfs f1, const_0@l(r12)
+blr
+fpvBombDistance_Original:
+lis r12, Bomb_distance@ha ; replaced call
+addi r12, r12, Bomb_distance@l
+mtctr r12
+bctr
+
+0x02A2C9AC = bla fpvBombDistance
+0x02A2C550 = Bomb_distance:
+
+
+; ==================================================================================
+; Enemies rammed by the drone. Every frame each of them asks whether it hurt itself falling: when it did
+; not, the DLL may answer that the drone hit it. The game then does all the rest, as for a fall.
+; r3 = its damage manager, r4 to r9 = where the answer goes
+
+FpvRamArgs = 0x10
+
+fpvRam:
+stwu r1, -0x40(r1)
+mflr r0
+stw r0, 0x44(r1)
+stw r3, FpvRamArgs + 0x00(r1)
+stw r4, FpvRamArgs + 0x04(r1)
+stw r5, FpvRamArgs + 0x08(r1)
+stw r6, FpvRamArgs + 0x0C(r1)
+stw r7, FpvRamArgs + 0x10(r1)
+stw r8, FpvRamArgs + 0x14(r1)
+stw r9, FpvRamArgs + 0x18(r1)
+bl Damage_checkFall
+cmpwi r3, 0
+bne fpvRam_Done
+lis r12, fpvBlockEvents@ha
+lwz r12, fpvBlockEvents@l(r12)
+cmpwi r12, 1
+bne fpvRam_Done
+addi r3, r1, FpvRamArgs
+bla import.coreinit.hook_FpvRam
+fpvRam_Done:
+lwz r0, 0x44(r1)
+mtlr r0
+addi r1, r1, 0x40
+blr
+
+0x02AEE7BC = bla fpvRam
+0x02AED8BC = Damage_checkFall:

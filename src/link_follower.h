@@ -10,7 +10,8 @@
 class LinkFollower {
 public:
     static constexpr float kMaxDistance = 60.0f;   // horizontal, before Link is moved
-    static constexpr float kNearDistance = 3.0f;   // same, when others may go after the drone: the game sends them to Link
+    static constexpr float kNearDistance = 3.0f;   // same, while an enemy is after the drone: the game sends it to Link
+    static constexpr float kHuntTime = 15.0f;      // s, an enemy that stopped noticing the drone gives up
     static constexpr float kHomeShare = 0.75f;     // closer than this share of it to his place, Link goes back to it
     static constexpr float kProbeDepth = 1500.0f;
     static constexpr float kCooldown = 0.25f;      // lets the game catch up with the last move
@@ -24,8 +25,13 @@ public:
         m_home = home;
     }
 
-    // One frame of flight, after the drone's own step.
-    void beginStep(Vec3 link, Vec3 drone, float dt, float maxDistance = kMaxDistance) {
+    // An enemy noticed the drone.
+    void hunted() { m_hunt = kHuntTime; }
+
+    // One frame of flight, after the drone's own step. Link stays visible at his place as long as he can.
+    void beginStep(Vec3 link, Vec3 drone, float dt) {
+        const float maxDistance = m_hunt > 0 ? kNearDistance : kMaxDistance;
+        m_hunt -= dt;
         m_wait -= dt;
         m_probe = Probe::None;
         m_moving = false;
@@ -109,7 +115,7 @@ private:
     enum class Probe { None, Below, Home };
 
     Vec3 m_home, m_from, m_target, m_travel;
-    float m_wait = 0, m_held = 0;
+    float m_wait = 0, m_held = 0, m_hunt = 0;
     int m_solid = 0;
     Probe m_probe = Probe::None;
     bool m_moving = false, m_away = false, m_returning = false;

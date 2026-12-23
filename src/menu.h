@@ -33,6 +33,7 @@ public:
     bool takeChanged();
 
     std::wstring status; // e.g. the current wind
+    bool noBetaflight = false; // it can't start
     std::vector<Line> lines() const;
 
 private:
@@ -40,7 +41,7 @@ private:
         // first page: what changes from one flight to the next
         Drone, View, Mode, Collisions, Weather, Enemies, More,
         // second page: set once
-        Speed, Camera, Tilt, Rate, Effect, Display, Link, Throttle, Radio, Calibrate, Reset
+        Flight, Speed, Camera, Tilt, Rate, Ramming, Effect, Display, Sounds, Link, Throttle, Radio, Calibrate, Reset
     };
     std::vector<Item> items() const; // of the page being shown
     void change(Item item, int step);

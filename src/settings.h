@@ -14,15 +14,18 @@ struct Settings {
     bool display = true;       // the flight display
     Model model = Model::Freestyle;
     bool chase = false;        // seen from behind instead of from its camera
-    int flightSpeed = 100;     // %, of the real drone
+    bool betaflight = true;    // real flight controller, else the simple model
+    int flightSpeed = 100;     // %, of the real drone, simple model only
     Enemies enemies = Enemies::Ignore;
+    bool ramming = true;       // enemies hit by the drone are hurt
     bool realistic = false;    // crashes and blows make the drone tumble
     int weather = -1;          // -1 = as the game decides, else a Weather
     int weatherEffect = 100;   // %, on the drone
     bool acro = false;
-    int cameraTilt = 20;       // degrees
+    int cameraTilt = 20;       // degrees, negative = looks down
     int maxTilt = 55;          // degrees, angle mode
     int maxRate = 550;         // degrees/s, acro
+    int sounds = 70;           // %, volume of the drone
     bool linkFollows = true;
     bool realThrottle = false; // see Drone
     StickCalibration sticks;

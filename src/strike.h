@@ -59,6 +59,13 @@ inline Vec3 blastOf(Vec3 centre, Vec3 drone) {
     return force > 0 ? normalize(normalize(away) + Vec3{ 0, 0.35f, 0 }) * (32 * force) : Vec3{};
 }
 
+// What an enemy hit by the drone loses, in the game's points: a red Bokoblin has 13. Grows with the energy
+// of the blow, so with the weight of the drone and the square of its speed. 0 when it's only a touch.
+constexpr float kRamSpeed = 6; // m/s
+inline int ramDamage(float mass, float speed) {
+    return speed < kRamSpeed ? 0 : std::min(30, 1 + static_cast<int>(0.5f * mass * speed * speed / 20));
+}
+
 // Speed given to a drone of 650 g. Harder than real for arrows, or they would hardly be felt.
 inline Vec3 pushOf(Attack attack, Vec3 velocity) {
     const float speed = length(velocity);

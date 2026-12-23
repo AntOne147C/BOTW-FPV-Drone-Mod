@@ -187,9 +187,9 @@ const wchar_t* windName(float speed, float angle) {
     return a < kPi / 4 ? L"TAILWIND" : a > kPi * 3 / 4 ? L"HEADWIND" : angle > 0 ? L"FROM LEFT" : L"FROM RIGHT";
 }
 
-// One block of the display, `w` x `h`, painted by `draw`.
+// A see-through picture, `w` x `h`, painted by `draw`.
 template <class Draw>
-Placed block(float w, float h, float scale, float x, float y, Draw draw) {
+Placed canvas(float w, float h, float scale, float x, float y, Draw draw) {
     Placed out;
     out.x = static_cast<int>(x);
     out.y = static_cast<int>(y);
@@ -204,10 +204,17 @@ Placed block(float w, float h, float scale, float x, float y, Draw draw) {
     g.SetPixelOffsetMode(PixelOffsetModeHalf);
     g.ScaleTransform(scale, scale);
     const Artist art{ g };
-    art.box(1, 1, w - 2, h - 2, std::min(24.0f, h / 2 - 1), Color(165, 12, 17, 23));
     draw(g, art);
     g.Flush(FlushIntentionSync);
     return out;
+}
+// The same on a dark plate: one block of the display
+template <class Draw>
+Placed block(float w, float h, float scale, float x, float y, Draw draw) {
+    return canvas(w, h, scale, x, y, [&](Graphics& g, const Artist& art) {
+        art.box(1, 1, w - 2, h - 2, std::min(24.0f, h / 2 - 1), Color(165, 12, 17, 23));
+        draw(g, art);
+    });
 }
 }
 
@@ -220,9 +227,12 @@ void Hud::update(const HudData& data, float dt) {
     m_time = std::fmod(m_time + dt, 3600.0f);
     m_appear = std::min(1.0f, m_appear + dt / 0.6f);
     m_icon = data.weather == m_shown.weather ? std::min(1.0f, m_icon + dt / 0.45f) : 0.0f;
-    const bool changed[4] = { data.model != m_shown.model, data.acro != m_shown.acro, data.realistic != m_shown.realistic, data.chase != m_shown.chase };
+    const bool changed[4] = { data.model != m_shown.model, data.acro != m_shown.acro, data.realistic != m_shown.realistic, data.chase != m_shown.chase || data.cameraTilt != m_shown.cameraTilt };
     for (int i = 0; i < 4; ++i) {
         m_flash[i] = changed[i] ? 1.0f : std::max(0.0f, m_flash[i] - dt / 1.2f);
+    }
+    for (int i = 0; i < 2; ++i) {
+        m_bombFlash[i] = data.bombs[i] != m_shown.bombs[i] ? 1.0f : std::max(0.0f, m_bombFlash[i] - dt / 0.8f);
     }
     if (data.stunned > 0.15f) {
         m_worst = m_shown.stunned > 0.15f ? std::max(m_worst, data.stunned) : data.stunned;
@@ -375,7 +385,7 @@ std::vector<Placed> Hud::paint(int screenWidth, int screenHeight) const {
     }
 
     { // the drone and how it is set, top centre
-        constexpr float w = 666, h = 62;
+        constexpr float w = 706, h = 62;
         out.push_back(block(w, h, scale, (width - w * scale) / 2, 24 * scale - hidden * 120, [&](Graphics&, const Artist& art) {
             const Airframe& frame = airframeOf(m_shown.model);
             const auto lit = [&](int i) { return m_flash[i] * (0.65f + 0.35f * std::sin(m_time * 14)); };
@@ -388,7 +398,54 @@ std::vector<Placed> Hud::paint(int screenWidth, int screenHeight) const {
             const Color green(255, 130, 230, 150), orange(255, 255, 176, 96), violet(255, 190, 160, 255);
             badge(330, 80, frame.assisted ? L"GPS" : m_shown.acro ? L"ACRO" : L"ANGLE", frame.assisted ? green : m_shown.acro ? orange : kAccent, lit(1));
             badge(418, 152, m_shown.realistic ? L"REAL CRASHES" : L"SOFT CRASHES", m_shown.realistic ? orange : green, lit(2));
-            badge(578, 70, m_shown.chase ? L"3RD" : L"FPV", violet, lit(3));
+            const std::wstring tilt = L"FPV " + std::to_wstring(m_shown.cameraTilt) + static_cast<wchar_t>(0xB0); // degree sign
+            badge(578, 110, m_shown.chase ? L"3RD" : tilt.c_str(), violet, lit(3));
+        }));
+    }
+
+    { // the two bombs and the laser, next to the speed: the game has its map on the other side
+        const float w = m_shown.laser ? 308.0f : 214.0f;
+        constexpr float h = 122;
+        out.push_back(block(w, h, scale, margin + (236 + 14) * scale - hidden * 550, height - margin - h * scale, [&](Graphics& g, const Artist& art) {
+            const wchar_t* const keys[][2] = { { L"L", L"R" }, { L"1", L"2" }, { L"", L"" } };
+            for (int i = 0; i < 2; ++i) {
+                const float x = 60 + 94.0f * i, y = 46;
+                const BombState state = m_shown.bombs[i];
+                const float beat = 0.5f + 0.5f * std::sin(m_time * 9);
+                const Color color = state == BombState::Out ? mix(Color(255, 255, 176, 96), Color(255, 255, 92, 72), beat)
+                    : state == BombState::Ready ? kAccent : Color(110, 206, 216, 223);
+                const float size = 19 * (1 + 0.25f * m_bombFlash[i]);
+                if (state != BombState::Recharging) art.disc(x, y, size + 9 + (state == BombState::Out ? 4 * beat : 0), fade(color, 0.2f));
+                if (i == 0) {
+                    art.disc(x, y, size, fade(color, 0.35f));
+                    art.arc(x, y, size, 0, 360, 3.5f, color);
+                } else {
+                    art.box(x - size * 0.9f, y - size * 0.9f, size * 1.8f, size * 1.8f, 5, fade(color, 0.35f));
+                    Pen edge(color, 3.5f);
+                    edge.SetLineJoin(LineJoinRound);
+                    g.DrawRectangle(&edge, x - size * 0.9f, y - size * 0.9f, size * 1.8f, size * 1.8f);
+                }
+                art.disc(x, y, 5, color);
+                if (state == BombState::Recharging) art.arc(x, y, size + 8, m_time * 200, 90, 3, kSoft);
+                const std::wstring key = keys[static_cast<int>(m_shown.input)][i];
+                const wchar_t* word = state == BombState::Out ? L"DETONATE" : state == BombState::Ready ? L"DROP" : L"WAIT";
+                if (!key.empty()) art.text(key, x - 27, 22, 15, kSoft, StringAlignmentCenter, true);
+                art.text(word, x, 98, 14, state == BombState::Recharging ? kSoft : kWhite, StringAlignmentCenter, true);
+            }
+            if (m_shown.laser) { // an eye that opens
+                constexpr float x = 248, y = 46;
+                const float charge = m_shown.charge, rest = m_shown.cooling;
+                const Color color = rest > 0 ? Color(110, 206, 216, 223) : mix(kAccent, Color(255, 255, 82, 64), std::min(1.0f, charge * 1.5f));
+                if (rest <= 0) art.disc(x, y, 28 + 5 * charge, fade(color, 0.2f));
+                art.arc(x, y, 19, 0, 360, 3.5f, color);
+                art.disc(x, y, 7 + 5 * charge, color);
+                if (charge > 0) art.arc(x, y, 27, -90, 360 * charge, 3.5f, color);
+                if (rest > 0) art.arc(x, y, 27, -90, 360 * (1 - rest), 3, kSoft);
+                const wchar_t* const triggers[] = { L"ZR", L"SPACE", L"" };
+                art.text(triggers[static_cast<int>(m_shown.input)], x + (m_shown.input == HudData::Input::Keyboard ? 0.0f : -30.0f),
+                    m_shown.input == HudData::Input::Keyboard ? 12.0f : 22.0f, m_shown.input == HudData::Input::Keyboard ? 12.0f : 15.0f, kSoft, StringAlignmentCenter, true);
+                art.text(L"LASER", x, 98, 14, rest > 0 ? kSoft : kWhite, StringAlignmentCenter, true);
+            }
         }));
     }
 
@@ -417,4 +474,55 @@ std::vector<Placed> Hud::paint(int screenWidth, int screenHeight) const {
         }));
     }
     return out;
+}
+
+Placed paintAim(const AimData& aim, int screenWidth, int screenHeight) {
+    if (!startGdiplus() || aim.target.z < 0.1f) return {};
+    const float scale = screenHeight / 1080.0f, zoom = screenHeight * 0.5f / std::tan(aim.fieldOfView * 0.5f);
+    const auto place = [&](const Vec3& p) { return PointF(screenWidth * 0.5f + p.x / p.z * zoom, screenHeight * 0.5f - p.y / p.z * zoom); };
+    const PointF target = place(aim.target);
+    constexpr float kHalf = 62; // of the sight, at 1080p
+    const bool line = aim.charge > 0 && aim.muzzle.z > 0.05f; // the red light a Guardian aims with
+    const PointF from = line ? place(aim.muzzle) : target;
+    const float left = std::max(0.0f, std::min(target.X - kHalf * scale, from.X - 6 * scale)), top = std::max(0.0f, std::min(target.Y - kHalf * scale, from.Y - 6 * scale));
+    const float right = std::min(static_cast<float>(screenWidth), std::max(target.X + kHalf * scale, from.X + 6 * scale));
+    const float bottom = std::min(static_cast<float>(screenHeight), std::max(target.Y + (kHalf + 8) * scale, from.Y + 6 * scale));
+    if (right - left < 4 || bottom - top < 4) return {};
+    const float x = (target.X - std::floor(left)) / scale, y = (target.Y - std::floor(top)) / scale;
+    return canvas((right - left) / scale, (bottom - top) / scale, scale, std::floor(left), std::floor(top), [&](Graphics&, const Artist& art) {
+        const Color hot(255, 255, 62, 48), cold(150, 210, 220, 228);
+        const Color color = aim.cooling > 0 ? cold : aim.charge > 0 ? mix(kAccent, hot, std::min(1.0f, aim.charge * 2)) : kAccent;
+        if (line) {
+            const float fx = (from.X - std::floor(left)) / scale, fy = (from.Y - std::floor(top)) / scale;
+            art.line(fx, fy, x, y, 7, fade(hot, 0.16f + 0.2f * aim.charge));
+            art.line(fx, fy, x, y, 2.2f, fade(hot, 0.55f + 0.45f * aim.charge));
+        }
+        // Three marks around the point, that turn and close in while it charges
+        const float away = 34 - 16 * aim.charge + 8 * aim.cooling, turn = aim.charge * 2.1f;
+        for (int i = 0; i < 3; ++i) {
+            const float a = -kPi / 2 + i * 2 * kPi / 3 + turn, c = std::cos(a), s = std::sin(a);
+            const PointF mark[] = { { x + c * away, y + s * away }, { x + c * (away + 13) - s * 7, y + s * (away + 13) + c * 7 }, { x + c * (away + 13) + s * 7, y + s * (away + 13) - c * 7 } };
+            const PointF dark[] = { { x + c * (away - 3), y + s * (away - 3) }, { x + c * (away + 15) - s * 10, y + s * (away + 15) + c * 10 }, { x + c * (away + 15) + s * 10, y + s * (away + 15) - c * 10 } };
+            art.polygon(dark, 3, Color(90, 8, 14, 20));
+            art.polygon(mark, 3, color);
+        }
+        art.disc(x, y, 5, Color(110, 8, 14, 20));
+        art.disc(x, y, 3 + 2.5f * aim.charge, color);
+        if (aim.distance > 0) {
+            const std::wstring text = std::to_wstring(static_cast<int>(aim.distance + 0.5f)) + L" m";
+            art.text(text, x + 1, y + 59, 14, Color(160, 8, 14, 20), StringAlignmentCenter, true);
+            art.text(text, x, y + 58, 14, kWhite, StringAlignmentCenter, true);
+        }
+    });
+}
+
+Placed paintRecording(int seconds, int screenWidth, int screenHeight) {
+    if (!startGdiplus()) return {};
+    const float scale = std::min(screenHeight, screenWidth * 9 / 16) / 1080.0f;
+    return block(174, 46, scale, kMargin * scale, 128 * scale, [&](Graphics&, const Artist& art) {
+        art.disc(28, 23, 8, Color(255, 255, 72, 60));
+        wchar_t text[32];
+        swprintf_s(text, L"REC %d:%02d", seconds / 60, seconds % 60);
+        art.text(text, 48, 22, 20, kWhite, StringAlignmentNear, true);
+    });
 }

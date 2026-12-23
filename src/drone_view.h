@@ -6,7 +6,9 @@
 struct DroneView {
     Model model = Model::Freestyle;
     DronePose drone, camera;
+    float size = 1; // times the real one
     float fieldOfView = 1.1345f; // rad, from top to bottom
+    float nearest = 1, farthest = 25000; // m, what the game's depth picture covers
     float motors = 0.35f;        // 0..1
     float turned = 0;            // rad, how far the propellers went
     float ground = -1;           // m below the drone, for its shadow. Negative = none

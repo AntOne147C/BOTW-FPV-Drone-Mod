@@ -111,9 +111,10 @@ static void testBlast() {
     check(light.velocity().x > heavy.velocity().x * 1.3f && light.control() < 0.1f, "a light drone is thrown further");
 }
 
+static int widthOf(const Placed& p) { return p.deep ? p.panel.width / 2 : p.panel.width; } // the rest is distances
 static void blend(Panel& onto, const Placed& p) {
     for (int y = 0; y < p.panel.height; ++y) {
-        for (int x = 0; x < p.panel.width; ++x) {
+        for (int x = 0; x < widthOf(p); ++x) {
             const uint32_t s = p.panel.pixels[static_cast<size_t>(y) * p.panel.width + x], a = s >> 24;
             uint32_t& d = onto.pixels[static_cast<size_t>(y + p.y) * onto.width + x + p.x];
             uint32_t out = 0xFF000000;
@@ -129,7 +130,7 @@ static void testView(const char* directory) {
     Panel sheet;
     constexpr int kWidth = 640, kHeight = 420;
     sheet.width = kWidth * 3;
-    sheet.height = kHeight * 4;
+    sheet.height = kHeight * 5;
     sheet.pixels.assign(static_cast<size_t>(sheet.width) * sheet.height, 0);
     for (int i = 0; i < static_cast<int>(Model::Count) * 2; ++i) {
         DroneView view;
@@ -147,13 +148,14 @@ static void testView(const char* directory) {
         for (int y = 0; y < kHeight; ++y) for (int x = 0; x < kWidth; ++x) cell.pixels[static_cast<size_t>(y) * kWidth + x] = 0xFF000000 | (120 + y / 8) << 16 | (160 + y / 10) << 8 | (130 - y / 8);
         blend(cell, drawDroneShadow(view, kWidth, kHeight));
         const Placed drone = drawDrone(view, kWidth, kHeight);
-        seen = seen && drone.panel.width > kWidth / 5 && drone.panel.height > kHeight / 6;
+        seen = seen && widthOf(drone) > kWidth / 5 && drone.panel.height > kHeight / 6;
         blend(cell, drone);
         for (int y = 0; y < kHeight; ++y) std::copy_n(&cell.pixels[static_cast<size_t>(y) * kWidth], kWidth, &sheet.pixels[static_cast<size_t>(y + i / 3 * kHeight) * sheet.width + i % 3 * kWidth]);
         const auto start = std::chrono::steady_clock::now();
         for (int k = 0; k < 10; ++k) drawDrone(view, 1920, 1080);
-        slowest = std::max(slowest, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() / 10);
-        if (!front) std::printf("%-17ls %zu triangles, %.0f mm from the centre to the tips\n", airframeOf(view.model).name, mesh.triangles.size(), mesh.reach * 1000);
+        const double took = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() / 10;
+        slowest = std::max(slowest, took);
+        if (!front) std::printf("%-17ls %zu triangles, %.0f mm from the centre to the tips, %.1f ms\n", airframeOf(view.model).name, mesh.triangles.size(), mesh.reach * 1000, took);
     }
     std::printf("3D drone filling a 1080p screen: up to %.2f ms\n", slowest);
     check(seen, "every model is drawn");
@@ -166,7 +168,7 @@ static void testView(const char* directory) {
         view.drone.pos = at;
         view.ground = 0.2f;
         const Placed p = drawDrone(view, 1920, 1080), s = drawDroneShadow(view, 1920, 1080);
-        for (const Placed* q : { &p, &s }) sane = sane && q->x >= 0 && q->y >= 0 && q->x + q->panel.width <= 1920 && q->y + q->panel.height <= 1080;
+        for (const Placed* q : { &p, &s }) sane = sane && q->x >= 0 && q->y >= 0 && q->x + widthOf(*q) <= 1920 && q->y + q->panel.height <= 1080;
     }
     check(sane, "never drawn outside of the screen");
 }

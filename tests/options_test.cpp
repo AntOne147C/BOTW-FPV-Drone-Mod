@@ -98,14 +98,16 @@ static void testWeather() {
     Airflow airflow;
     drone.spawn(DronePose::lookingAt({}, { 0, 0, -1 }));
     float farthest = 0;
+    Vec3 lean; // a pilot soon learns how much the wind asks for
     for (int i = 0; i < 60 * 60; ++i) {
         airflow.beginStep(drone.pose().pos, c, 1 / 60.0f);
         airflow.rayResult(false, {});
         drone.air = airflow.air();
         const Vec3 p = drone.pose().pos, v = drone.velocity();
         Sticks in;
-        in.roll = std::clamp(-0.08f * p.x - 0.12f * v.x, -1.0f, 1.0f);
-        in.pitch = std::clamp(0.08f * p.z + 0.12f * v.z, -1.0f, 1.0f);
+        lean = lean + p * (0.03f / 60);
+        in.roll = std::clamp(-0.08f * p.x - 0.12f * v.x - lean.x, -1.0f, 1.0f);
+        in.pitch = std::clamp(0.08f * p.z + 0.12f * v.z + lean.z, -1.0f, 1.0f);
         in.throttle = std::clamp(-0.2f * p.y - 0.2f * v.y, -1.0f, 1.0f);
         drone.beginStep(in, 1 / 60.0f);
         Ray ray;
@@ -177,19 +179,20 @@ static void testCalibration() {
     settings.flightSpeed = 150;
     settings.display = false;
     settings.realistic = true;
+    settings.ramming = false;
     settings.model = Model::Racer;
     settings.chase = true;
     const wchar_t* path = L"options_test.ini";
     Settings read;
-    check(settings.save(path) && read.load(path) && read.weather == 3 && read.acro && read.enemies == Enemies::Attack && read.flightSpeed == 150 && !read.display && read.realistic && read.model == Model::Racer && read.chase && std::fabs(read.sticks.travel(4) - travel) < 0.002f, "settings survive a restart");
+    check(settings.save(path) && read.load(path) && read.weather == 3 && read.acro && read.enemies == Enemies::Attack && read.flightSpeed == 150 && !read.display && read.realistic && !read.ramming && read.model == Model::Racer && read.chase && std::fabs(read.sticks.travel(4) - travel) < 0.002f, "settings survive a restart");
     std::FILE* file = nullptr;
     if (_wfopen_s(&file, path, L"w") == 0) {
-        std::fputs("weather=99\ndrone=42\nenemies=7\nflightSpeed=100000\nmaxTilt=abc\nstick4=0\nstick9=1\nmaxRate=nan\nnonsense\n=\ncameraTilt=-1e30\n", file);
+        std::fputs("weather=99\ndrone=42\nenemies=7\nflightSpeed=100000\nmaxTilt=abc\nstick4=0\nstick9=1\nmaxRate=nan\nnonsense\n=\ncameraTilt=-1e30\nsounds=-50\n", file);
         std::fclose(file);
     }
     Settings bad;
     bad.load(path);
-    check(bad.weather == 8 && bad.model == Model::CameraDrone && bad.enemies == Enemies::Attack && bad.flightSpeed == 100 && bad.maxTilt == 55 && bad.maxRate == 550 && bad.cameraTilt == 20 && bad.sticks.travel(4) > 0.2f, "a damaged file does no harm");
+    check(bad.weather == 8 && bad.model == Model::Sheikah && bad.enemies == Enemies::Attack && bad.flightSpeed == 100 && bad.maxTilt == 55 && bad.maxRate == 550 && bad.cameraTilt == 20 && bad.sounds == 0 && bad.sticks.travel(4) > 0.2f, "a damaged file does no harm");
     _wremove(path);
 }
 
@@ -242,9 +245,21 @@ static void testMenu(const char* directory) {
     check(menu.lines().size() <= 10, "the first page stays short");
     select(menu, L"More settings");
     menu.key(Menu::Key::Accept);
+    check(!select(menu, L"Flight speed") && select(menu, L"Flight model"), "Betaflight flies at its real speed");
+    menu.key(Menu::Key::Right);
+    check(!settings.betaflight, "the simple model can be chosen");
     select(menu, L"Flight speed");
     for (int i = 0; i < 20; ++i) menu.key(Menu::Key::Right);
     check(settings.flightSpeed == 200, "values stop at their limits");
+    select(menu, L"Camera tilt");
+    for (int i = 0; i < 40; ++i) menu.key(Menu::Key::Left);
+    const int lowest = settings.cameraTilt;
+    for (int i = 0; i < 40; ++i) menu.key(Menu::Key::Right);
+    check(lowest == -90 && settings.cameraTilt == 50, "the camera looks from straight down to well ahead");
+    settings.cameraTilt = -35;
+    select(menu, L"Drone sounds");
+    menu.key(Menu::Key::Right);
+    check(settings.sounds == 80, "the drone can be made louder");
     settings.flightSpeed = 100;
     check(select(menu, L"Maximum tilt") && !select(menu, L"Rotation speed"), "only the settings of the flight mode in use");
     const Panel more = paintPanel(menu.lines(), 1080);
@@ -267,7 +282,7 @@ static void testMenu(const char* directory) {
 
 // The speed option changes the speeds, not the hover.
 static void testFlightSpeed() {
-    float level[3] = {}, fall[3] = {};
+    float level[3] = {}, fall[3] = {}, stops[3] = {};
     bool hovers = true;
     const float choices[3] = { 0.5f, 1, 2 };
     for (int i = 0; i < 3; ++i) {
@@ -290,10 +305,18 @@ static void testFlightSpeed() {
         Sticks down;
         down.throttle = -1;
         fall[i] = -fly(down, 30).velocity().y * 3.6f;
+        Drone coasting = fly(forward, 10);
+        const auto along = [&] { return std::hypot(coasting.velocity().x, coasting.velocity().z); };
+        while (along() > 28 * choices[0] && coasting.pose().up.y < 0.99f) coasting.beginStep({}, 1 / 60.0f);
+        const float from = along();
+        for (int k = 0; k < 60; ++k) coasting.beginStep({}, 1 / 60.0f);
+        stops[i] = along() / from;
         std::printf("flight speed %3.0f %%: forward %.0f km/h, falling %.0f km/h\n", choices[i] * 100, level[i], fall[i]);
     }
     check(hovers, "hovers at every flight speed");
-    check(level[0] < level[1] * 0.6f && level[2] > level[1] * 1.8f && fall[2] > fall[1] * 1.5f, "the option really changes the speed");
+    check(level[0] < level[1] * 0.6f && level[2] > level[1] * 1.8f, "the option really changes the speed");
+    std::printf("speed left 1 s after letting go: %.2f %.2f %.2f\n", stops[0], stops[1], stops[2]);
+    check(stops[2] <= stops[1] * 1.1f, "twice as fast, the air still slows it down once let go");
 }
 
 static void testHud(const char* directory) {
@@ -317,8 +340,15 @@ static void testHud(const char* directory) {
         data.acro = kind & 1;
         data.realistic = kind & 2;
         data.chase = kind & 4;
+        data.cameraTilt = 40 - kind * 15;
         data.struck = kind == 4;
         data.atEdge = kind == 5;
+        data.bombs[0] = static_cast<BombState>(kind % 3);
+        data.bombs[1] = static_cast<BombState>(kind / 3);
+        data.input = static_cast<HudData::Input>(kind % 3);
+        data.laser = data.model == Model::Sheikah || kind == 1;
+        data.charge = kind == 6 ? 0.6f : 0;
+        data.cooling = kind == 7 ? 0.4f : 0;
         std::vector<Placed> blocks;
         for (int i = 0; i < 90; ++i) {
             data.stunned = kind == 3 || kind == 4 ? std::max(0.0f, 2.2f - i / 60.0f) : 0;
@@ -334,7 +364,7 @@ static void testHud(const char* directory) {
         screen.width = width;
         screen.height = height;
         screen.pixels.assign(static_cast<size_t>(width) * height, 0xFF6E9A78);
-        good = good && blocks.size() == (kind >= 3 && kind <= 5 ? 5u : 4u);
+        good = good && blocks.size() == (kind >= 3 && kind <= 5 ? 6u : 5u);
         for (size_t i = 0; i < blocks.size(); ++i) {
             const Placed& a = blocks[i];
             good = good && a.panel.pixels[0] >> 24 == 0 && a.x >= 0 && a.y >= 0 && a.x + a.panel.width <= width && a.y + a.panel.height <= height;

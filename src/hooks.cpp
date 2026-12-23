@@ -12,12 +12,15 @@
 #include <utility>
 
 #include "cemu.h"
+#include "betaflight.h"
 #include "chase_camera.h"
 #include "drone.h"
 #include "link_follower.h"
 #include "log.h"
 #include "radio_device.h"
 #include "settings.h"
+#include "sound.h"
+#include "game_sound.h"
 #include "strike.h"
 #include "weather.h"
 
@@ -33,6 +36,8 @@ constexpr uint32_t kRayDelta = 0x0C;
 constexpr uint32_t kRayHit = 0x18;
 constexpr uint32_t kRayGroundHit = 0x24;
 constexpr uint32_t kRayExtraLayers = 0x28; // added to what Link collides with
+constexpr uint32_t kRayHitCollidable = 0x9C; // Havok's, in the query that follows. Only when the ray hit
+constexpr uint32_t kCollidableOwner = 0x10, kHavokBody = 0x0C; // from it to its Havok body, then to the game's
 // Havok layers Link's own mask leaves out
 constexpr uint32_t kLayerWater = 1u << 6;
 constexpr uint32_t kDroneLayers = kLayerWater
@@ -50,6 +55,8 @@ constexpr uint32_t kSharedCold = 0x0C; // 0 = as the game says, 1 = cold enough 
 
 // Link while others aim at the drone, else 0, then his replacement transform, aimed point and speed
 constexpr uint32_t kSharedAimActor = 0x10, kSharedAimMatrix = 0x14, kSharedAimPoint = 0x44, kSharedAimSpeed = 0x50;
+// Where the maps show Link, and which way he looks
+constexpr uint32_t kSharedMapPoint = 0x5C, kSharedMapAhead = 0x68;
 
 // ActorWiiU
 constexpr uint32_t kActorName = 0x04;
@@ -70,10 +77,12 @@ constexpr uint32_t kActorModel = 0x330, kModelUnitCount = 0x1C, kModelUnits = 0x
 constexpr uint32_t kActorOpacity = 0x33C;
 constexpr uint32_t kActorOpacityChanged = 0x436;
 constexpr uint32_t kPlayerMoveBits = 0x8DC;
+constexpr uint32_t kPlayerPlaceInstance = 0x1046BDD8, kPlayerPlacePoint = 0x58; // what the maps read: position, then direction
 // Event manager, and the event being played
 constexpr uint32_t kEventMgrInstance = 0x1046D3AC;
 constexpr uint32_t kActiveEvent = 0x175B0;
 constexpr uint32_t kEventName = 0x34;
+constexpr uint32_t kStartedFlow = 0x34, kStartedName = 0x14; // of the description of one about to start
 // Player: links to the actors he carries and wears
 constexpr uint32_t kPlayerWeapons = 0x7CC, kWeaponStride = 0x10;
 constexpr uint32_t kPlayerArmors = 0x1D94 + 0x08, kArmorStride = 0x0C;
@@ -83,19 +92,30 @@ constexpr uint32_t kProcLinkDataId = 0x3C, kProcLinkDataActor = 0x40;
 // ActCamera, final camera
 constexpr uint32_t kCameraPos = 0x5C0;
 constexpr uint32_t kCameraTarget = 0x5CC;
-constexpr uint32_t kCameraFieldOfView = 0x5E4;
 // sead::LookAtCamera
 constexpr uint32_t kLookAtSize = 0x58;
 constexpr uint32_t kLookAtPos = 0x34;
 constexpr uint32_t kLookAtAt = 0x40;
 constexpr uint32_t kLookAtUp = 0x4C;
+// agl::lyr::Layer, and its sead::PerspectiveProjection: near, far, field of view
+constexpr uint32_t kLayerProjection = 0x4C, kProjectionNear = 0x94;
 
 // KPADStatus of a Wii U Pro Controller
 constexpr uint32_t kPadSize = 0xF0, kPadDevice = 0x5C;
 constexpr uint8_t kPadDevicePro = 31;
 constexpr uint32_t kPadHold = 0x60, kPadPressed = 0x64, kPadReleased = 0x68, kPadLeft = 0x6C, kPadRight = 0x74;
 constexpr uint32_t kPadUp = 0x1, kPadLeftKey = 0x2, kPadX = 0x8, kPadA = 0x10, kPadY = 0x20, kPadB = 0x40, kPadPlus = 0x400, kPadMinus = 0x1000, kPadDown = 0x4000, kPadRightKey = 0x8000;
+constexpr uint32_t kPadL = 0x2000, kPadR = 0x200, kPadZR = 0x4;
 constexpr uint32_t kPadStickDirections = 0x3FC0000; // sticks as buttons
+// Answers of the bombs hook and its block on the stack, must match FpvBomb in the .asm
+constexpr uint32_t kBombDrop = 1, kBombDetonate = 2, kBombThrow = 3, kBombBeam = 4, kBombRead = 5;
+constexpr uint32_t kBombThere = 0x00, kBombWait = 0x08, kBombSlot = 0x10, kBombActor = 0x14, kBombBody = 0x18, kBombSpeed = 0x1C, kBombMatrix = 0x28, kBeamActor = 0x58;
+
+// An actor's damage manager
+constexpr uint32_t kDamageActor = 0x08, kDamageDirection = 0xB0, kDamageFlags = 0x18E;
+constexpr uint16_t kDamageHasDirection = 0x40; // thrown towards kDamageDirection
+constexpr uint32_t kReactStagger = 1, kReactThrown = 2; // of the game's reactions to a blow
+
 // What the game's pad code keeps next to its 16 samples
 constexpr uint32_t kPadCount = 0xF00, kPadError = 0xF04;
 
@@ -105,6 +125,7 @@ constexpr uint32_t kSensedActorLink = 0x04;   // of the description of what may 
 constexpr uint32_t kSenseSound = 1;           // 0 = sight, 2 = fear, 3 = touch
 // Loudness: from 0.5 they come and look, above 10 they are sure it is an enemy. Fades with distance.
 constexpr double kDroneNoise = 5.0;
+constexpr float kHuntDistance = 25.0f; // m, the game asks for those much further away too
 constexpr uint32_t kSensorType = 0x38, kHearingSensor = 0x1028B590;
 
 // World manager, and its weather and wind managers
@@ -117,6 +138,8 @@ constexpr uint32_t kStageMainField = 1;
 constexpr uint32_t kWeatherCurrent = 0x18;
 constexpr uint32_t kWindSpeed = 0x18, kWindDirection = 0x20, kWindGust = 0x64;
 
+constexpr float kDrawnSize = 1.4f; // the drone seen from behind: at its real size, it was hard to see
+
 using Clock = std::chrono::steady_clock;
 
 std::mutex s_mutex; // the game runs these hooks from several threads
@@ -126,8 +149,9 @@ struct { Vec3 from{ 0.35f, 0.85f, 0.4f }; float sun = 0.4f, day = 0.8f; } s_ligh
 DronePose s_view;   // what the renderer sees: the same, or from behind
 DronePose s_body;   // the drone itself
 ChaseCamera s_chase;
-struct { DronePose view, body; } s_rendered; // in the last picture asked for
+struct { DronePose view, body, eye; } s_rendered; // in the last picture asked for
 float s_fieldOfView = 1.1345f;
+float s_nearest = 1, s_farthest = 25000; // m, what the game draws
 bool s_struck = false; // the last loss of control came from a blow, not from a crash
 bool s_flying = false;
 bool s_atEdge = false;
@@ -145,9 +169,45 @@ std::atomic<uint32_t> s_player = 0;
 
 Settings s_settings;
 Menu s_menu(s_settings);
+Betaflight& s_betaflight = *new Betaflight; // never destroyed, its thread may still use it
 Airflow s_airflow;
 Conditions s_conditions;
-enum class RayOwner { Drone, Air, Camera, Link } s_rayOwner = RayOwner::Drone;
+// The two Sheikah bombs, round then cube
+struct BombSlot {
+    BombState state = BombState::Ready;
+    bool asked = false;         // its button was pressed
+    uint32_t actor = 0;         // just dropped: still has to get the speed of the drone
+    uint32_t out = 0;           // the drone goes through it for as long as it is there
+    int tries = 0;
+    Vec3 speed;
+    Clock::time_point dropped;
+};
+BombSlot s_bombs[2];
+Clock::time_point s_bombsSeen;  // the game asked what to do with them
+
+// Enemies the drone ran into, until the game takes the blow into account
+struct Rammed {
+    int damage = 0; // 0 = taken
+    Vec3 direction;
+    Clock::time_point time;
+};
+std::unordered_map<uint32_t, Rammed> s_rammed;
+
+// The laser of the Sheikah drone: the beam of the Guardians, shot where the camera looks
+constexpr uint32_t kActorVtable = 0xE8, kBeamVtable = 0x10000C34, kBeamTail = 0x86C; // where its trail begins
+struct Laser {
+    static constexpr float kReach = 300, kChargeTime = 0.7f, kCoolTime = 0.9f; // m, s
+    float charge = 0;          // 0 = idle, up to 1
+    float cooling = 0;         // 1..0
+    bool ready = false;        // to be shot, as soon as the game asks
+    bool look = false;         // the aim has to be measured in this step
+    float distance = -1;       // m from the camera, below 0 = nothing within reach
+    int tries = 0;             // the game may still be loading it
+    uint32_t beam = 0;         // the last one shot, while it flies
+    Clock::time_point shot;
+};
+Laser s_laser;
+enum class RayOwner { Drone, Air, Camera, Link, Aim } s_rayOwner = RayOwner::Drone;
 
 // Pad 1, read where the game reads it
 Sticks s_padRaw;
@@ -156,7 +216,9 @@ uint32_t s_padHold = 0;
 uint32_t s_padPressed = 0;      // since the last flight step
 bool s_padCaptured = false;     // the game doesn't see the pad
 Clock::time_point s_padTime;
-bool s_testLaunch = false;      // see injectTestPad
+RadioActions::Wish s_recordWish = RadioActions::Wish::None;
+bool s_launchAsked = false;     // outside of a flight step: while the game loads, or by a test
+constexpr auto kLoadingLimit = std::chrono::seconds(30);
 
 // The radio, read straight from USB
 RadioMap s_radioMap;
@@ -179,8 +241,14 @@ RadioState pollRadio() {
             s_radioMap = RadioMap::usual();
             s_radioReady = true;
         }
+        s_radioMap.useDjiButtons(state.vendor, state.product);
         if (id != 0) logLine("Radio %08x %s", id, s_radioReady ? "ready" : "must be set up in the menu");
     }
+    static uint32_t seen = 0;
+    for (uint32_t fresh = state.buttons & ~seen, i = 0; i < 32; ++i) {
+        if (fresh >> i & 1) logLine("Radio button %u, first press", i + 1);
+    }
+    seen |= state.buttons;
     return state;
 }
 
@@ -235,6 +303,10 @@ bool pressed(int vk, bool& wasDown) {
     return result;
 }
 
+bool pressedScan(UINT scanCode, bool& wasDown) {
+    return pressed(static_cast<int>(MapVirtualKeyW(scanCode, MAPVK_VSC_TO_VK)), wasDown);
+}
+
 bool isPlayerController(uint32_t controller) {
     const uint32_t player = s_player;
     if (!cemu::isHeapPointer(player)) {
@@ -244,10 +316,12 @@ bool isPlayerController(uint32_t controller) {
     return cemu::isHeapPointer(physics) && cemu::readU32(physics + kPhysicsController) == controller;
 }
 
-Vec3 linkPosition() {
-    const uint32_t matrix = s_player + kActorMatrix;
+Vec3 positionOf(uint32_t actor) {
+    const uint32_t matrix = actor + kActorMatrix;
     return { cemu::readFloat(matrix + 12), cemu::readFloat(matrix + 28), cemu::readFloat(matrix + 44) };
 }
+
+Vec3 linkPosition() { return positionOf(s_player); }
 
 bool linkHidden() { return s_follower.away() && s_flying; }
 
@@ -261,6 +335,10 @@ const char* activeEvent() {
     const uint32_t event = cemu::isHeapPointer(manager) ? cemu::readU32(manager + kActiveEvent) : 0;
     return cemu::isHeapPointer(event) ? gameString(cemu::readU32(event + kEventName)) : nullptr;
 }
+
+// The front of the drone, where the beam comes out
+// The pupil of the Sheikah drone
+Vec3 muzzle(const DronePose& body, float size) { return body.pos + (body.fwd * 0.076f + body.up * 0.0305f) * size; }
 
 // Does this link between actors lead to Link?
 bool linksToPlayer(uint32_t link) {
@@ -292,17 +370,30 @@ bool belongsToLink(uint32_t actor) {
     return false;
 }
 
-// Link's physics stops in menus and loading screens: give the camera back to the game there.
-bool cameraIsOurs() {
-    // On the way back it must stay with Link even then, or the game would wait forever for his surroundings.
-    const auto limit = s_follower.returning() ? std::chrono::milliseconds(30000) : std::chrono::milliseconds(300);
-    return s_flying && Clock::now() - s_lastTick < limit;
-}
+// In flight the game's menus can't be opened: it only stops Link to load what is around him, when the drone
+// is faster than that. Past the limit, something else is going on: give everything back to the game.
+bool inFlight() { return s_flying && Clock::now() - s_lastTick < kLoadingLimit; }
+bool loading() { return inFlight() && Clock::now() - s_lastTick > std::chrono::milliseconds(300); }
 
 void saveSettings() {
     if (!s_settings.save(besideDll(L"BotwFpv.ini").c_str())) {
         logLine("Could not save the settings");
     }
+}
+
+// Every picture: what is heard now
+void pollSounds() {
+    SoundScene scene;
+    scene.volume = s_settings.sounds / 100.0f;
+    scene.flying = inFlight() && !loading() && !s_follower.returning() && !s_menu.open();
+    if (scene.flying) {
+        scene.power = s_drone.motors();
+        scene.reach = s_drone.frame().size * 0.8f; // props included
+        scene.speed = length(s_drone.velocity() - s_drone.air.wind);
+        scene.turn = std::min(1.0f, length(s_drone.spin()) / 9);
+        scene.distance = s_settings.chase ? length(s_view.pos - s_body.pos) : 0;
+    }
+    sounds().scene(scene);
 }
 
 void readConditions() {
@@ -387,7 +478,7 @@ bool attackOf(const char* name, Attack& out) {
     } else if (starts("Enemy_") || starts("Animal_")) {
         out = Attack::Body;
     } else if (has("Bullet") || has("Beam") || has("IceBall") || has("FireBall") || has("ThunderBall") || has("WaterBall")
-        || has("RockBall") || has("Rock_") || has("BarrelBomb") || has("RemoteBomb") || has("Bomb_Weapon") || has("ForThrowing")) {
+        || has("RockBall") || has("Rock_") || has("BarrelBomb") || has("Bomb_Weapon") || has("ForThrowing")) {
         out = Attack::Heavy;
     } else {
         return false;
@@ -395,18 +486,20 @@ bool attackOf(const char* name, Attack& out) {
     return true;
 }
 
-// Is this actor exploding? Whatever explodes in the game has a body for it, only in the world during the blast.
-bool explodes(uint32_t actor) {
+// The first body of an actor that is in the world and that `wanted` accepts, from the name of its set and its own.
+template <class Wanted>
+uint32_t bodyInWorld(uint32_t actor, Wanted wanted) {
     const uint32_t physics = cemu::readU32(actor + kActorPhysics);
     if (!cemu::isHeapPointer(physics)) {
-        return false;
+        return 0;
     }
     const uint32_t count = std::min(cemu::readU32(physics + kPhysicsSetCount), 16u), sets = cemu::readU32(physics + kPhysicsSets);
     for (uint32_t i = 0; i < count && cemu::isHeapPointer(sets); ++i) {
         const uint32_t set = cemu::readU32(sets + i * 4);
-        if (!cemu::isHeapPointer(set) || std::strcmp(gameString(cemu::readU32(set + kSetName)), "Atk") != 0) {
+        if (!cemu::isHeapPointer(set)) {
             continue;
         }
+        const char* setName = gameString(cemu::readU32(set + kSetName));
         const uint32_t bodyCount = std::min(cemu::readU32(set + kSetBodyCount), 16u), bodies = cemu::readU32(set + kSetBodies);
         for (uint32_t k = 0; k < bodyCount && cemu::isHeapPointer(bodies); ++k) {
             const uint32_t body = cemu::readU32(bodies + k * 4);
@@ -414,12 +507,51 @@ bool explodes(uint32_t actor) {
                 continue;
             }
             const uint32_t havok = cemu::readU32(body + kBodyHavok);
-            if (cemu::isHeapPointer(havok) && std::strstr(gameString(cemu::readU32(havok + kHavokName) & ~1u), "Explode")) {
-                return true;
+            if (cemu::isHeapPointer(havok) && wanted(setName, gameString(cemu::readU32(havok + kHavokName) & ~1u), body)) {
+                return body;
             }
         }
     }
-    return false;
+    return 0;
+}
+
+// Is this actor exploding? Whatever explodes in the game has a body for it, only in the world during the blast.
+bool explodes(uint32_t actor) {
+    return bodyInWorld(actor, [](const char* set, const char* body, uint32_t) { return std::strcmp(set, "Atk") == 0 && std::strstr(body, "Explode"); }) != 0;
+}
+
+// Did the ray stop on a bomb the drone dropped?
+bool hitOwnBomb(uint32_t scratch) {
+    const uint32_t collidable = cemu::readU32(scratch + kRayHitCollidable);
+    if (!cemu::isHeapPointer(collidable)) {
+        return false;
+    }
+    const auto toOwner = static_cast<int8_t>(cemu::readU32(collidable + kCollidableOwner) >> 24);
+    const uint32_t hit = cemu::readU32(collidable + toOwner + kHavokBody);
+    return std::any_of(std::begin(s_bombs), std::end(s_bombs), [&](const BombSlot& bomb) {
+        return bomb.out != 0 && bodyInWorld(bomb.out, [&](const char*, const char*, uint32_t body) { return body == hit; }) != 0;
+    });
+}
+
+Placement placementOf(uint32_t actor) {
+    const uint32_t matrix = actor + kActorMatrix;
+    Placement place;
+    for (uint32_t k = 0; k < 3; ++k) {
+        place.axes[k] = { cemu::readFloat(matrix + k * 4), cemu::readFloat(matrix + 16 + k * 4), cemu::readFloat(matrix + 32 + k * 4) };
+    }
+    place.pos = positionOf(actor);
+    return place;
+}
+
+// The room it takes, small when the game doesn't say.
+Box boxOf(uint32_t actor) {
+    const Vec3 scale = cemu::readVec3(actor + kActorScale), low = cemu::readVec3(actor + kActorBox), high = cemu::readVec3(actor + kActorBox + 12);
+    const Box box{ { low.x * scale.x, low.y * scale.y, low.z * scale.z }, { high.x * scale.x, high.y * scale.y, high.z * scale.z } };
+    if (!isFinite(box.min) || !isFinite(box.max) || length(box.max - box.min) > 15
+        || box.min.x > box.max.x || box.min.y > box.max.y || box.min.z > box.max.z) {
+        return { { -0.2f, -0.2f, -0.2f }, { 0.2f, 0.2f, 0.2f } };
+    }
+    return box;
 }
 
 // Follows everything around the drone that could hit it, from one frame to the next.
@@ -453,12 +585,7 @@ void takeStrikes(float dt) {
         if (!cemu::isHeapPointer(actor)) {
             break;
         }
-        const uint32_t matrix = actor + kActorMatrix;
-        Placement place;
-        for (uint32_t k = 0; k < 3; ++k) {
-            place.axes[k] = { cemu::readFloat(matrix + k * 4), cemu::readFloat(matrix + 16 + k * 4), cemu::readFloat(matrix + 32 + k * 4) };
-        }
-        place.pos = { cemu::readFloat(matrix + 12), cemu::readFloat(matrix + 28), cemu::readFloat(matrix + 44) };
+        const Placement place = placementOf(actor);
         Attack attack;
         const char* name = gameString(cemu::readU32(actor + kActorName));
         if (!(length(place.pos - drone) < kRange)) {
@@ -477,8 +604,9 @@ void takeStrikes(float dt) {
             }
             continue;
         }
-        if (!attackOf(name, attack)) {
-            continue;
+        if (!attackOf(name, attack)
+            || (now - s_laser.shot < std::chrono::seconds(2) && std::strcmp(name, "GuardianBeam") == 0)) {
+            continue; // not what the drone just shot
         }
         Tracked& tracked = s_tracked[actor];
         const Placement before = std::exchange(tracked.place, place);
@@ -487,13 +615,8 @@ void takeStrikes(float dt) {
         if (!known || now - tracked.lastHit < std::chrono::milliseconds(600)) {
             continue;
         }
-        const Vec3 scale = cemu::readVec3(actor + kActorScale), low = cemu::readVec3(actor + kActorBox), high = cemu::readVec3(actor + kActorBox + 12);
-        Box box{ { low.x * scale.x, low.y * scale.y, low.z * scale.z }, { high.x * scale.x, high.y * scale.y, high.z * scale.z } };
+        Box box = boxOf(actor);
         float slowest = kMinSpeed;
-        if (!isFinite(box.min) || !isFinite(box.max) || length(box.max - box.min) > 15
-            || box.min.x > box.max.x || box.min.y > box.max.y || box.min.z > box.max.z) {
-            box = { { -0.2f, -0.2f, -0.2f }, { 0.2f, 0.2f, 0.2f } };
-        }
         if (attack == Attack::Body) { // the box has room for its arms
             const Vec3 centre = (box.min + box.max) * 0.5f;
             box.min.x = centre.x + (box.min.x - centre.x) * 0.6f;
@@ -521,6 +644,7 @@ void takeStrikes(float dt) {
     if (hardest > 0) {
         s_drone.strike(push, at);
         s_struck = true;
+        sounds().play(Cue::Crash, hardest / 12);
     } else if (s_drone.stunned() <= 0) {
         s_struck = false;
     }
@@ -529,6 +653,44 @@ void takeStrikes(float dt) {
     }
     if (s_tracked.size() > 200) {
         std::erase_if(s_tracked, [&](const auto& entry) { return entry.second.frame != frame; });
+    }
+}
+
+// Which enemies will the drone run into during this step? They are hurt like by a horse.
+void ramEnemies(float dt) {
+    constexpr float kRange = 20, kLonger = 1.3f; // looks a little further than the step: its length changes
+    const auto now = Clock::now();
+    std::erase_if(s_rammed, [&](const auto& entry) { return now - entry.second.time > std::chrono::milliseconds(800); });
+    const Vec3 drone = s_drone.pose().pos, velocity = s_drone.velocity();
+    const float speed = length(velocity);
+    const uint32_t manager = cemu::readU32(kActorMgrInstance);
+    const int damage = ramDamage(s_drone.frame().mass, speed);
+    if (damage == 0 || !cemu::isHeapPointer(manager)) {
+        return;
+    }
+    const uint32_t head = manager + kActorListHead, nodeOffset = cemu::readU32(manager + kActorListNode);
+    uint32_t node = cemu::readU32(head + 4);
+    for (uint32_t i = 0; i < kMaxActors && node != head && cemu::isHeapPointer(node); ++i, node = cemu::readU32(node + 4)) {
+        const uint32_t actor = node - nodeOffset;
+        if (!cemu::isHeapPointer(actor)) {
+            break;
+        }
+        if (!(length(positionOf(actor) - drone) < kRange) || s_rammed.contains(actor)) {
+            continue;
+        }
+        const char* name = gameString(cemu::readU32(actor + kActorName));
+        if (std::strncmp(name, "Enemy_", 6) != 0) {
+            continue;
+        }
+        const Placement place = placementOf(actor);
+        const Box box = boxOf(actor);
+        Hit hit;
+        if (!sweptHit(place, place, box, drone, drone + velocity * (dt * kLonger), s_drone.radius(), dt, hit)) {
+            continue;
+        }
+        s_rammed[actor] = { damage, velocity * (1 / speed), now };
+        logLine("Rammed %.40s at %.0f m/s, damage %d", name, speed, damage);
+        sounds().play(Cue::Ram, speed / 25);
     }
 }
 
@@ -548,6 +710,10 @@ uint32_t advance(uint32_t scratch) {
         s_rayOwner = RayOwner::Drone;
     } else if (s_step == Step::Fly && s_airflow.nextRay(ray)) {
         s_rayOwner = RayOwner::Air;
+    } else if (s_step == Step::Fly && std::exchange(s_laser.look, false)) {
+        s_rayOwner = RayOwner::Aim;
+        const DronePose eye = s_drone.cameraPose();
+        ray = { eye.pos, eye.fwd * Laser::kReach };
     } else if (s_step == Step::Look) {
         s_rayOwner = RayOwner::Camera;
         ray = s_chase.ray();
@@ -556,7 +722,7 @@ uint32_t advance(uint32_t scratch) {
         haveRay = s_follower.nextRay(ray);
     }
     if (haveRay) {
-        cemu::writeU32(scratch + kRayExtraLayers, s_rayOwner == RayOwner::Drone ? kDroneLayers : kLayerWater); // never put Link under water
+        cemu::writeU32(scratch + kRayExtraLayers, s_rayOwner == RayOwner::Drone || s_rayOwner == RayOwner::Aim ? kDroneLayers : kLayerWater); // never put Link under water
         cemu::writeVec3(scratch + kRayFrom, ray.from);
         cemu::writeVec3(scratch + kRayDelta, ray.delta);
         cemu::writeVec3(scratch + kRayHit, ray.from + ray.delta);
@@ -572,6 +738,7 @@ uint32_t advance(uint32_t scratch) {
     const bool atEdge = s_drone.keepInside(FlightArea::around(linkPosition()));
     if (atEdge && !s_atEdge) {
         const Vec3 pos = s_drone.pose().pos, link = linkPosition();
+        sounds().play(Cue::Warning);
         logLine("Range limit at %.1f %.1f %.1f, Link at %.1f %.1f %.1f", pos.x, pos.y, pos.z, link.x, link.y, link.z);
     }
     s_atEdge = atEdge;
@@ -581,23 +748,69 @@ uint32_t advance(uint32_t scratch) {
     } else {
         publish();
     }
+    if (s_drone.impactSpeed() > 1.5f) {
+        static Clock::time_point last;
+        if (const auto now = Clock::now(); now - last > std::chrono::milliseconds(180)) {
+            last = now;
+            sounds().play(Cue::Crash, (s_drone.impactSpeed() - 1.5f) / 12);
+        }
+    }
     if (s_drone.impactSpeed() > 2.0f) {
         logLine("Impact at %.1f m/s, position %.1f %.1f %.1f", s_drone.impactSpeed(), s_drone.pose().pos.x, s_drone.pose().pos.y, s_drone.pose().pos.z);
     }
     if (s_settings.linkFollows) {
-        s_follower.beginStep(linkPosition(), s_drone.pose().pos, s_dt,
-            s_settings.enemies == Enemies::Ignore ? LinkFollower::kMaxDistance : LinkFollower::kNearDistance);
+        s_follower.beginStep(linkPosition(), s_drone.pose().pos, s_dt);
     }
     return advance(scratch);
+}
+
+// The maps are centred on the drone. The arrow is its nose, the light its camera.
+void shareMap(uint32_t shared) {
+    const bool drone = s_flying && !s_follower.returning();
+    static Vec3 ahead{ 0, 0, -1 }; // kept while the nose points straight up or down
+    if (const Vec3 nose{ s_body.fwd.x, 0, s_body.fwd.z }; drone && length(nose) > 0.15f) {
+        ahead = normalize(nose);
+    }
+    if (drone) {
+        cemu::writeVec3(shared + kSharedMapPoint, s_body.pos);
+        cemu::writeVec3(shared + kSharedMapAhead, ahead);
+    } else { // on his way back, and just after
+        const uint32_t place = cemu::readU32(kPlayerPlaceInstance);
+        if (cemu::isHeapPointer(place)) {
+            std::memcpy(cemu::memoryBase + shared + kSharedMapPoint, cemu::memoryBase + place + kPlayerPlacePoint, 24);
+        }
+    }
 }
 
 void endFlight(const char* why) {
     logLine("%s at %.1f %.1f %.1f, Link %s", why, s_shown.pos.x, s_shown.pos.y, s_shown.pos.z,
         s_follower.away() ? "goes back to his place" : "didn't move");
+    sounds().play(Cue::Landing);
     if (s_follower.away()) {
         s_follower.startReturn(s_shown.pos);
     } else {
         s_flying = false;
+        s_protectLeft = 1.0f; // the time to show him again: he may have been hidden, too far from the drone
+    }
+}
+
+// Pressing is enough: it charges, then shoots. Held, it goes on.
+void updateLaser(bool there, bool fire, float dt) {
+    if (!there || s_drone.stunned() > 0) {
+        s_laser.charge = 0;
+        s_laser.ready = false;
+        s_laser.look = there;
+        return;
+    }
+    s_laser.look = true;
+    s_laser.cooling = std::max(0.0f, s_laser.cooling - dt / Laser::kCoolTime);
+    if (s_laser.charge == 0 && fire && s_laser.cooling == 0) {
+        sounds().play(Cue::LaserCharge);
+        s_laser.charge = 0.001f;
+    } else if (s_laser.charge > 0 && !s_laser.ready) {
+        s_laser.charge = std::min(1.0f, s_laser.charge + dt / Laser::kChargeTime);
+        s_laser.ready = s_laser.charge >= 1;
+        s_laser.tries = 0;
     }
 }
 
@@ -630,6 +843,10 @@ void hook_FpvTick(PPCInterpreter* cpu) {
         saveSettings();
         logLine("Link %s", s_settings.linkFollows ? "follows the drone" : "stays where he is");
     }
+    if (s_settings.betaflight) { // ready long before the first flight
+        s_betaflight.start(besideDll(L"libfpv\\libfpv.dll"), besideDll(L"Betaflight"), logLine);
+    }
+    s_menu.noBetaflight = s_betaflight.failed();
     readConditions();
     readLight();
     const RadioState radio = pollRadio();
@@ -644,7 +861,11 @@ void hook_FpvTick(PPCInterpreter* cpu) {
     }
     const uint32_t pad = std::exchange(s_padPressed, 0);
     const bool landing = radioAsks || (s_flying && (pad & kPadMinus) != 0);
-    if ((pressed(VK_F7, flyKey) || std::exchange(s_testLaunch, false) || landing) && s_haveGameCamera && !s_follower.returning()) {
+    const bool asked = pressed(VK_F7, flyKey) || std::exchange(s_launchAsked, false) || landing;
+    if (asked && !s_haveGameCamera) {
+        logLine("F7, but the game's camera was never seen: another graphic pack or mod may change it");
+    }
+    if (asked && s_haveGameCamera && !s_follower.returning()) {
         if (s_flying) {
             endFlight("Landing");
         } else if (const char* event = activeEvent()) {
@@ -657,11 +878,15 @@ void hook_FpvTick(PPCInterpreter* cpu) {
             s_drone.spawn(s_takeOffPose);
             s_airflow.reset();
             s_tracked.clear();
+            s_rammed.clear();
+            for (BombSlot& bomb : s_bombs) bomb = {};
+            s_laser = {};
             s_struck = s_atEdge = false;
             s_chase.reset(s_drone.pose());
             s_chase.beginStep(s_drone, 0);
             publish();
             s_follower.takeOff(linkPosition());
+            sounds().play(Cue::TakeOff);
             logLine("Take-off at %.1f %.1f %.1f", s_shown.pos.x, s_shown.pos.y, s_shown.pos.z);
         }
     }
@@ -682,6 +907,7 @@ void hook_FpvTick(PPCInterpreter* cpu) {
     const bool snow = weather == static_cast<int>(Weather::Snow) || weather == static_cast<int>(Weather::HeavySnow);
     cemu::writeU32(shared + kSharedCold, weather < 0 ? 0 : snow ? 1 : 2);
     shareAim(shared);
+    shareMap(shared);
     if (!s_flying) {
         return;
     }
@@ -704,10 +930,12 @@ void hook_FpvTick(PPCInterpreter* cpu) {
         logLine("  weather %d, game wind %.1f, at the drone %.1f %.1f %.1f, rain %.2f", static_cast<int>(s_conditions.weather),
             s_conditions.windSpeed, air.wind.x, air.wind.y, air.wind.z, air.rain);
         const Sticks& used = s_source.radio() ? s_radioSticks : s_padRaw;
-        logLine("  sticks: throttle %.2f yaw %.2f pitch %.2f roll %.2f, %s", used.throttle, used.yaw, used.pitch, used.roll,
+        logLine("  sticks: throttle %.2f yaw %.2f pitch %.2f roll %.2f, %s, %s", used.throttle, used.yaw, used.pitch, used.roll,
+            s_drone.piloted() ? "Betaflight" : "simple model",
             s_source.radio() ? "radio" : now - s_padTime < std::chrono::milliseconds(250) ? "pad ok" : "pad not seen");
     }
     if (s_menu.open()) { // the drone waits, frozen in place
+        s_laser = {};
         s_tracked.clear();
         s_drone.choose(s_settings.model);
         s_drone.cameraTilt = static_cast<float>(s_settings.cameraTilt);
@@ -729,12 +957,14 @@ void hook_FpvTick(PPCInterpreter* cpu) {
     if (chase != s_settings.chase) {
         s_settings.chase = chase;
         s_chase.reset(s_drone.pose());
+        sounds().play(Cue::Switch);
         saveSettings();
         logLine("View %s", s_settings.chase ? "from behind" : "from the drone");
     }
     const bool acro = wanted(RadioMap::Mode, pressed('M', modeKey) || (pad & kPadA), s_settings.acro);
     if (acro != s_settings.acro && !s_drone.frame().assisted) {
         s_settings.acro = acro;
+        sounds().play(Cue::Switch);
         saveSettings();
         logLine("Mode %s", s_settings.acro ? "Acro" : "Angle");
     }
@@ -742,12 +972,26 @@ void hook_FpvTick(PPCInterpreter* cpu) {
     if (pressed('R', recoverKey) || (pad & kPadX) || recover == Wish::On || recover == Wish::Swap) {
         s_drone.recover();
     }
-    const float tilt = axis(pressed(VK_PRIOR, tiltUpKey) || (pad & kPadUp), pressed(VK_NEXT, tiltDownKey) || (pad & kPadDown));
-    if (tilt != 0) {
+    // A switch of the radio keeps tilting for as long as it is held.
+    static float tiltWait = 0;
+    const bool tiltUp = s_radioActions.held(RadioMap::TiltUp), tiltDown = s_radioActions.held(RadioMap::TiltDown);
+    const bool tiltFirst = s_radioActions.wish(RadioMap::TiltUp) != Wish::None || s_radioActions.wish(RadioMap::TiltDown) != Wish::None;
+    tiltWait -= dt;
+    float tilt = axis(pressed(VK_PRIOR, tiltUpKey) || (pad & kPadUp), pressed(VK_NEXT, tiltDownKey) || (pad & kPadDown));
+    if (tiltUp != tiltDown && (tiltFirst || tiltWait <= 0)) {
+        tilt = tiltUp ? 1.0f : -1.0f;
+        tiltWait = tiltFirst ? 0.4f : 0.15f;
+    }
+    if (const int before = s_settings.cameraTilt; tilt != 0) {
         s_settings.cameraTilt += static_cast<int>(tilt) * 5;
         s_settings.clamp();
-        saveSettings();
+        if (s_settings.cameraTilt != before) {
+            sounds().play(Cue::Tilt);
+            saveSettings();
+        }
     }
+    if (pad & kPadRightKey) s_recordWish = Wish::Swap;
+    if (const Wish record = s_radioActions.wish(RadioMap::Record); record != Wish::None) s_recordWish = record;
     s_drone.choose(s_settings.model);
     s_drone.mode = s_settings.acro ? FlightMode::Acro : FlightMode::Angle;
     s_drone.cameraTilt = static_cast<float>(s_settings.cameraTilt);
@@ -756,14 +1000,284 @@ void hook_FpvTick(PPCInterpreter* cpu) {
     s_drone.speed = s_settings.flightSpeed / 100.0f;
     s_drone.realistic = s_settings.realistic;
     s_drone.realThrottle = s_settings.realThrottle;
+    s_drone.pilot = s_settings.betaflight ? &s_betaflight : nullptr;
     if (s_settings.realistic) {
         takeStrikes(dt);
     }
+    if (s_settings.ramming) {
+        ramEnemies(dt);
+    }
+    static bool roundKey = false, cubeKey = false;
+    // Radios without a button for the laser: the one of the round bomb shoots it.
+    const RadioMap::Action trigger = s_radioMap.switches[RadioMap::Laser].used() ? RadioMap::Laser : RadioMap::RoundBomb;
+    const bool laser = s_drone.frame().laser;
+    const bool round = pressedScan(0x02, roundKey) || (pad & kPadL)
+        || (s_radioActions.wish(RadioMap::RoundBomb) != Wish::None && !(laser && trigger == RadioMap::RoundBomb));
+    const bool fire = (keyDown(VK_SPACE) && cemuHasFocus()) || (pad & kPadZR) || ((s_padHold & kPadZR) && now - s_padTime < std::chrono::milliseconds(250))
+        || s_radioActions.held(trigger) || s_radioActions.wish(trigger) != Wish::None;
+    updateLaser(laser, fire, dt);
+    const bool cube = pressedScan(0x03, cubeKey) || (pad & kPadR) || s_radioActions.wish(RadioMap::CubeBomb) != Wish::None;
+    s_bombs[0].asked = s_bombs[0].asked || round;
+    s_bombs[1].asked = s_bombs[1].asked || cube;
     s_step = Step::Fly;
     s_airflow.beginStep(s_drone.pose().pos, s_conditions, dt);
     s_drone.air = s_airflow.air();
     s_drone.beginStep(readSticks(dt), dt);
     cpu->gpr[3] = advance(scratch);
+}
+
+// Where a bomb leaves the drone: under it, or behind when there is no room. Upright, turned like the drone.
+void writeBombPlace(uint32_t matrix) {
+    constexpr float kRoom = 0.5f; // of the biggest bomb, from its centre
+    const DronePose& pose = s_drone.pose();
+    const Vec3 ahead = normalize({ pose.fwd.x, 0, pose.fwd.z }, { 0, 0, 1 }), side = cross({ 0, 1, 0 }, ahead);
+    const float below = s_drone.radius() + kRoom + 0.1f, ground = s_airflow.ground();
+    Vec3 pos = pose.pos - Vec3{ 0, below, 0 };
+    if (ground >= 0 && ground < below + kRoom) {
+        pos = pose.pos - ahead * below + Vec3{ 0, std::max(0.0f, kRoom - ground), 0 };
+    } else { // it stays still for its first frames: lower in a dive, or the drone would be on it already
+        const float dive = std::max(0.0f, -s_drone.velocity().y) * 0.06f;
+        pos.y -= ground >= 0 ? std::min(dive, ground - below - kRoom) : dive;
+    }
+    const Vec3 rows[3] = { { side.x, 0, ahead.x }, { side.y, 1, ahead.y }, { side.z, 0, ahead.z } };
+    const float place[3] = { pos.x, pos.y, pos.z };
+    for (uint32_t i = 0; i < 3; ++i) {
+        cemu::writeVec3(matrix + i * 16, rows[i]);
+        cemu::writeFloat(matrix + i * 16 + 12, place[i]);
+    }
+}
+
+// The nose of the drone as it is drawn. From inside, just under the picture.
+Vec3 beamStart() {
+    if (s_settings.chase) return muzzle(s_drone.pose(), kDrawnSize);
+    const DronePose eye = s_drone.cameraPose();
+    return eye.pos + eye.fwd * 0.8f - eye.up * 0.5f;
+}
+
+// The trail stays tied to the nose, or a fast drone would leave it behind.
+void holdBeamTail() {
+    if (s_laser.beam == 0) return;
+    if (Clock::now() - s_laser.shot > std::chrono::milliseconds(2500) || cemu::readU32(s_laser.beam + kActorVtable) != kBeamVtable) {
+        s_laser.beam = 0;
+        return;
+    }
+    cemu::writeVec3(s_laser.beam + kBeamTail, beamStart());
+}
+
+// Where the beam starts and goes: its third axis points at what the camera has in the middle of its picture.
+void writeBeamPlace(uint32_t matrix) {
+    const DronePose eye = s_drone.cameraPose();
+    const Vec3 from = beamStart(), at = eye.pos + eye.fwd * (s_laser.distance > 0 ? s_laser.distance : Laser::kReach);
+    const Vec3 ahead = length(at - from) > 1 ? normalize(at - from) : eye.fwd; // too close, it would go sideways
+    const Vec3 side = normalize(cross(std::fabs(ahead.y) < 0.95f ? Vec3{ 0, 1, 0 } : Vec3{ 1, 0, 0 }, ahead)), up = cross(ahead, side);
+    const Vec3 rows[3] = { { side.x, up.x, ahead.x }, { side.y, up.y, ahead.y }, { side.z, up.z, ahead.z } };
+    // Its flash is as big as a Guardian: right at the nose, it would hide everything.
+    const Vec3 start = from + ahead * std::min(14.0f, length(at - from) * 0.5f);
+    const float place[3] = { start.x, start.y, start.z };
+    for (uint32_t i = 0; i < 3; ++i) {
+        cemu::writeVec3(matrix + i * 16, rows[i]);
+        cemu::writeFloat(matrix + i * 16 + 12, place[i]);
+    }
+}
+
+// The sounds of the laser are those of the Guardians, read from the player's game a piece per frame. The .asm has the same numbers.
+class GuardianSounds {
+public:
+    // True when the game has something to do for it.
+    bool next() {
+        if (m_step == Step::Done) return false;
+        const uint32_t result = cemu::readU32(kFile + kResult);
+        switch (m_step) {
+            case Step::Start: {
+                MEMORY_BASIC_INFORMATION room;
+                if (VirtualQuery(cemu::memoryBase + kFile, &room, sizeof room) == 0 || room.State != MEM_COMMIT || !(room.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE))) {
+                    logLine("No room to read the sounds of the Guardians");
+                    m_step = Step::Done;
+                    return false;
+                }
+                std::memset(cemu::memoryBase + kFile, 0, kData);
+                const std::string path = std::string("/vol/content/Sound/Resource/") + kFiles[m_file] + ".bars";
+                std::memcpy(cemu::memoryBase + kFile + kPath, path.c_str(), path.size() + 1);
+                std::memcpy(cemu::memoryBase + kFile + kMode, "r", 2);
+                m_bytes.clear();
+                return ask(Step::Open);
+            }
+            case Step::Open:
+                if (static_cast<int32_t>(result) < 0) {
+                    logLine("%s can't be read, error %d", kFiles[m_file], static_cast<int32_t>(result));
+                    cemu::writeU32(kFile + kHandle, 0);
+                    return ask(Step::Close);
+                }
+                return ask(Step::Read);
+            case Step::Read:
+                if (const int32_t count = static_cast<int32_t>(result); count > 0 && count <= static_cast<int32_t>(kPart)) {
+                    const uint8_t* part = cemu::memoryBase + kFile + kData;
+                    m_bytes.insert(m_bytes.end(), part, part + count);
+                    if (count == static_cast<int32_t>(kPart) && m_bytes.size() < 4 << 20) return ask(Step::Read);
+                }
+                return ask(Step::Close);
+            default:
+                take();
+                m_step = ++m_file < static_cast<int>(std::size(kFiles)) ? Step::Start : Step::Done;
+                return false;
+        }
+    }
+
+private:
+    enum class Step : uint32_t { Start, Open, Read, Close, Done } m_step = Step::Start;
+    static constexpr const char* kFiles[] = { "GuardianBeam", "GuardianBeamCannon" };
+    static constexpr uint32_t kFile = 0x01BF0000, kResult = 0x00, kHandle = 0x04, kStep = 0x08, kPath = 0x40, kMode = 0xC0, kData = 0x4000, kPart = 0x7FC0;
+    int m_file = 0;
+    std::vector<uint8_t> m_bytes;
+
+    bool ask(Step step) {
+        m_step = step;
+        cemu::writeU32(kFile + kStep, static_cast<uint32_t>(step));
+        return true;
+    }
+    void take() {
+        const auto found = [&](const char* name, float level) {
+            std::vector<float> sound = soundFromBars(m_bytes, name);
+            for (float& v : sound) v *= level;
+            logLine("Sound %s: %.2f s", name, sound.size() / static_cast<float>(SoundMixer::kRate));
+            return sound;
+        };
+        if (m_file == 0) {
+            sounds().record(Cue::LaserShot, found("SE_Guardian_Beam02", 0.85f));
+        } else { // locked, and it charges
+            std::vector<float> charge = found("SE_Guardian_Charge", 0.9f);
+            const std::vector<float> locked = found("guardian_beamsightlocked", 0.5f);
+            if (!charge.empty()) {
+                for (size_t i = 0; i < std::min(charge.size(), locked.size()); ++i) charge[i] += locked[i];
+            }
+            sounds().record(Cue::LaserCharge, std::move(charge));
+        }
+        m_bytes = {};
+    }
+};
+GuardianSounds s_guardianSounds;
+
+// r3 = block shared with the .asm. Called again after every order, until the answer is 0.
+void hook_FpvBombs(PPCInterpreter* cpu) {
+    cpu->returnToCaller();
+    const uint32_t block = cpu->gpr[3];
+    cpu->gpr[3] = 0;
+    std::scoped_lock lock(s_mutex);
+    if (const uint32_t made = cemu::readU32(block + kBombActor)) {
+        BombSlot& bomb = s_bombs[cemu::readU32(block + kBombSlot) & 1];
+        cemu::writeU32(block + kBombActor, 0);
+        bomb.actor = bomb.out = made;
+        bomb.tries = 0;
+    }
+    if (!inFlight()) {
+        return;
+    }
+    s_bombsSeen = Clock::now();
+    holdBeamTail();
+    if (const uint32_t made = cemu::readU32(block + kBeamActor)) {
+        cemu::writeU32(block + kBeamActor, 0);
+        s_laser.ready = false;
+        s_laser.charge = 0;
+        s_laser.cooling = 1;
+        s_laser.beam = made;
+        s_laser.shot = s_bombsSeen;
+        sounds().play(Cue::LaserShot);
+        logLine("Laser %08X shot at %.1f m", made, s_laser.distance);
+    } else if (s_laser.ready && !s_follower.returning()) {
+        static Clock::time_point asked;
+        if (s_bombsSeen - asked > std::chrono::milliseconds(15)) { // once per frame, not until the game can
+            asked = s_bombsSeen;
+            if (++s_laser.tries > 60) {
+                logLine("The game has no beam to shoot");
+                sounds().play(Cue::BombRefused);
+                s_laser.ready = false;
+                s_laser.charge = 0;
+                s_laser.cooling = 1;
+            } else {
+                writeBeamPlace(block + kBombMatrix);
+                cpu->gpr[3] = kBombBeam;
+                return;
+            }
+        }
+    }
+    if (s_drone.frame().laser) {
+        static Clock::time_point asked;
+        if (s_bombsSeen - asked > std::chrono::milliseconds(10)) { // once per frame
+            asked = s_bombsSeen;
+            if (s_guardianSounds.next()) {
+                cpu->gpr[3] = kBombRead;
+                return;
+            }
+        }
+    }
+    for (uint32_t i = 0; i < 2; ++i) {
+        BombSlot& bomb = s_bombs[i];
+        const bool there = (cemu::readU32(block + kBombThere + i * 4) & 0xFF) != 0;
+        const bool waiting = (cemu::readU32(block + kBombWait + i * 4) & 0xFF) != 0;
+        bomb.state = there ? BombState::Out : waiting ? BombState::Recharging : BombState::Ready;
+        if (!there && s_bombsSeen - bomb.dropped > std::chrono::seconds(1)) bomb.out = 0;
+        if (bomb.actor != 0) { // its body enters the world a little later
+            const uint32_t body = there ? bodyInWorld(bomb.actor, [](const char* set, const char*, uint32_t) { return std::strcmp(set, "Body") == 0; }) : 0;
+            if (body != 0) {
+                bomb.actor = 0;
+                cemu::writeU32(block + kBombBody, body);
+                cemu::writeVec3(block + kBombSpeed, bomb.speed);
+                cpu->gpr[3] = kBombThrow;
+                return;
+            }
+            if (++bomb.tries > 30) bomb.actor = 0;
+        }
+        if (!std::exchange(bomb.asked, false) || s_follower.returning()) {
+            continue;
+        }
+        const char* name = i == 0 ? "round" : "cube";
+        if (bomb.state == BombState::Recharging) {
+            logLine("The %s bomb is recharging", name);
+            sounds().play(Cue::BombRefused);
+            continue;
+        }
+        cemu::writeU32(block + kBombSlot, i);
+        if (bomb.state == BombState::Out) {
+            logLine("Detonates the %s bomb", name);
+            sounds().play(Cue::BombDetonate);
+            cpu->gpr[3] = kBombDetonate;
+            return;
+        }
+        sounds().play(Cue::BombRelease);
+        bomb.speed = s_drone.velocity();
+        bomb.dropped = s_bombsSeen;
+        writeBombPlace(block + kBombMatrix);
+        logLine("Drops the %s bomb at %.0f m/s", name, length(bomb.speed));
+        cpu->gpr[3] = kBombDrop;
+        return;
+    }
+}
+
+// An enemy didn't hurt itself falling: did the drone hit it? r3 = its damage manager, then where to write the
+// damage, two values left at 0, the kind of blow (a fall's), how it reacts, and how high its body
+// goes when it dies (4 for a fall, that is 25 m up).
+void hook_FpvRam(PPCInterpreter* cpu) {
+    cpu->returnToCaller();
+    const uint32_t args = cpu->gpr[3];
+    cpu->gpr[3] = 0;
+    std::scoped_lock lock(s_mutex);
+    if (s_rammed.empty()) {
+        return;
+    }
+    const uint32_t manager = cemu::readU32(args);
+    const auto found = s_rammed.find(cemu::readU32(manager + kDamageActor));
+    if (found == s_rammed.end() || found->second.damage == 0) {
+        return;
+    }
+    const uint32_t damage = std::exchange(found->second.damage, 0);
+    const uint32_t values[] = { damage, 0, 0, 0xF, damage < 3 ? kReactStagger : kReactThrown, 0 };
+    for (uint32_t i = 0; i < std::size(values); ++i) {
+        cemu::writeU32(cemu::readU32(args + 4 + i * 4), values[i]);
+    }
+    cemu::writeVec3(manager + kDamageDirection, found->second.direction);
+    const uint32_t flags = cemu::readU32(manager + kDamageFlags - 2);
+    cemu::writeU32(manager + kDamageFlags - 2, flags | kDamageHasDirection);
+    cpu->gpr[3] = 1;
 }
 
 // For automatic tests: with BOTWFPV_TEST_PAD set, buttons and sticks come from that text file. Its top bit is F7.
@@ -794,7 +1308,7 @@ void injectTestPad(uint32_t samples, uint32_t count) {
         cemu::writeU32(sample + kPadReleased, i == count - 1 ? before & ~hold : 0);
         for (uint32_t k = 0; k < 4; ++k) cemu::writeFloat(sample + kPadLeft + k * 4, sticks[k]);
     }
-    s_testLaunch = s_testLaunch || (hold & ~before) >> 31;
+    s_launchAsked = s_launchAsked || (hold & ~before) >> 31;
     before = hold;
 }
 
@@ -817,7 +1331,7 @@ void hook_FpvPad(PPCInterpreter* cpu) {
     const auto now = Clock::now();
     injectTestPad(samples, count);
     const uint32_t hold = cemu::readU32(samples + kPadHold);
-    const bool flying = s_flying && now - s_lastTick < std::chrono::milliseconds(300);
+    const bool flying = inFlight();
     const uint32_t newKeys = s_padCaptured ? hold & ~s_padHold : 0;
     s_padRaw = { cemu::readFloat(samples + kPadLeft + 4), cemu::readFloat(samples + kPadLeft),
         cemu::readFloat(samples + kPadRight + 4), cemu::readFloat(samples + kPadRight) };
@@ -847,6 +1361,11 @@ void hook_FpvPad(PPCInterpreter* cpu) {
     }
 }
 
+// Would it go to Link? The others only look, or run away.
+bool canHunt(const char* name) {
+    return std::strncmp(name, "Enemy_", 6) == 0 || std::strncmp(name, "Animal_Bear", 11) == 0 || std::strncmp(name, "Animal_Wolf", 11) == 0;
+}
+
 // An actor may be about to notice something. r3 = its awareness, r4 = sense, r5 = position, r6 = what,
 // r7 = its transform. r11 = room for a position and a transform. Returns 1 in r12 when nothing is noticed.
 void hook_FpvSense(PPCInterpreter* cpu) {
@@ -863,13 +1382,22 @@ void hook_FpvSense(PPCInterpreter* cpu) {
     }
     const bool noticed = !s_follower.returning()
         && (s_settings.enemies == Enemies::Attack || (s_settings.enemies == Enemies::Curious && cpu->gpr[4] == kSenseSound));
-    static Clock::time_point lastLog[2][4];
+    const uint32_t actor = cemu::readU32(cpu->gpr[3] + kAwarenessActor);
+    const char* name = cemu::isHeapPointer(actor) ? gameString(cemu::readU32(actor + kActorName)) : "?";
+    static Clock::time_point lastLog[2][4], lastHunt;
     const auto now = Clock::now();
+    if (noticed && canHunt(name)) {
+        const float distance = length(positionOf(actor) - s_shown.pos);
+        const bool close = distance < kHuntDistance;
+        if (close) s_follower.hunted();
+        if (now - lastHunt > std::chrono::seconds(3)) {
+            lastHunt = now;
+            logLine("%.40s %.0f m away%s", name, distance, close ? ", after the drone" : "");
+        }
+    }
     if (auto& last = lastLog[noticed][cpu->gpr[4] & 3]; now - last > std::chrono::seconds(10)) {
         last = now;
-        const uint32_t actor = cemu::readU32(cpu->gpr[3] + kAwarenessActor);
-        logLine("%.40s %s the drone, sense %u", cemu::isHeapPointer(actor) ? gameString(cemu::readU32(actor + kActorName)) : "?",
-            noticed ? "notices" : "ignores", cpu->gpr[4]);
+        logLine("%.40s %s the drone, sense %u", name, noticed ? "notices" : "ignores", cpu->gpr[4]);
     }
     if (!noticed) {
         cpu->gpr[12] = 1;
@@ -918,8 +1446,24 @@ void hook_FpvRayResult(PPCInterpreter* cpu) {
     cpu->returnToCaller();
     const uint32_t scratch = cpu->gpr[3];
     std::scoped_lock lock(s_mutex);
-    const bool hit = (cpu->gpr[4] & 0xFF) != 0;
+    bool hit = (cpu->gpr[4] & 0xFF) != 0;
     const Vec3 hitPos = cemu::readVec3(scratch + kRayHit);
+    // The bombs it dropped don't stop the drone: look again from just behind. The laser does hit them.
+    static int again = 0;
+    if (hit && s_rayOwner != RayOwner::Aim && s_rayOwner != RayOwner::Link && again < 8 && hitOwnBomb(scratch)) {
+        const Vec3 from = cemu::readVec3(scratch + kRayFrom), delta = cemu::readVec3(scratch + kRayDelta);
+        const Vec3 next = hitPos + normalize(delta) * 0.02f, rest = from + delta - next;
+        if (dot(rest, delta) > 0) {
+            ++again;
+            cemu::writeVec3(scratch + kRayFrom, next);
+            cemu::writeVec3(scratch + kRayDelta, rest);
+            cemu::writeVec3(scratch + kRayHit, next + rest);
+            cpu->gpr[3] = kCastRay;
+            return;
+        }
+        hit = false;
+    }
+    again = 0;
     switch (s_rayOwner) {
         case RayOwner::Drone: s_drone.rayResult(hit, hitPos); break;
         case RayOwner::Air: s_airflow.rayResult(hit, hitPos); break;
@@ -928,6 +1472,7 @@ void hook_FpvRayResult(PPCInterpreter* cpu) {
             publish();
             break;
         case RayOwner::Link: s_follower.rayResult(hit, hitPos); break;
+        case RayOwner::Aim: s_laser.distance = hit ? length(hitPos - s_drone.cameraPose().pos) : -1; break;
     }
     cpu->gpr[3] = advance(scratch);
 }
@@ -968,12 +1513,13 @@ void hook_FpvEventGate(PPCInterpreter* cpu) {
     std::scoped_lock lock(s_mutex);
     // No recent tick: Link isn't being played (loading, title screen), leave the game alone.
     const auto now = Clock::now();
-    const bool block = now - s_lastTick < std::chrono::seconds(1);
+    const bool block = inFlight() || now - s_lastTick < std::chrono::seconds(1);
     cpu->gpr[3] = block ? 1 : 0;
     static Clock::time_point lastLog;
     if (now - lastLog > std::chrono::seconds(20)) { // the game keeps trying
         lastLog = now;
-        logLine("Event %s (%08X)", block ? "refused" : "allowed", info);
+        const uint32_t flow = cemu::readU32(info + kStartedFlow);
+        logLine("Event %s: %.60s", block ? "refused" : "allowed", flow != 0 ? gameString(cemu::readU32(flow + kStartedName)) : "?");
     }
 }
 
@@ -1051,11 +1597,9 @@ void hook_FpvGameplayCamera(PPCInterpreter* cpu) {
     cpu->returnToCaller();
     const uint32_t camera = cpu->gpr[31];
     std::scoped_lock lock(s_mutex);
-    if (cameraIsOurs()) {
+    if (inFlight()) {
         cemu::writeVec3(camera + kCameraPos, s_view.pos);
         cemu::writeVec3(camera + kCameraTarget, s_view.pos + s_view.fwd * 5.0f);
-        const float fieldOfView = cemu::readFloat(camera + kCameraFieldOfView);
-        s_fieldOfView = fieldOfView > 0.3f && fieldOfView < 2.2f ? fieldOfView : 1.1345f;
         return;
     }
     s_gameCameraPos = cemu::readVec3(camera + kCameraPos);
@@ -1063,19 +1607,52 @@ void hook_FpvGameplayCamera(PPCInterpreter* cpu) {
     s_haveGameCamera = isFinite(s_gameCameraPos) && isFinite(s_gameCameraTarget);
 }
 
-// r3 = the game's render camera, r12 = our copy. Returns the one to use in r3.
+// The game loads the world around its render camera, but stops moving it while it waits for the ground under
+// Link. Too far from him, it would wait forever: bring that camera to him. The picture stays the drone's.
+void helpLoading(uint32_t camera) {
+    static bool waiting = false;
+    static Clock::time_point since;
+    if (loading() != waiting) {
+        waiting = !waiting;
+        const Vec3 link = linkPosition(), drone = s_shown.pos;
+        if (waiting) {
+            since = s_lastTick;
+            logLine("The game loads around Link at %.1f %.1f %.1f, drone at %.1f %.1f %.1f, %.0f m/s", link.x, link.y, link.z, drone.x, drone.y, drone.z,
+                length(s_drone.velocity()));
+        } else {
+            logLine("%s after %.1f s", s_flying ? "Loaded" : "Flight over", std::chrono::duration<float>(Clock::now() - since).count());
+        }
+    }
+    if (waiting) {
+        const Vec3 link = linkPosition();
+        cemu::writeVec3(camera + kLookAtPos, link + Vec3{ 0, 3, 6 });
+        cemu::writeVec3(camera + kLookAtAt, link + Vec3{ 0, 1, 0 });
+    }
+}
+
+// r3 = the game's render camera, r11 = the layer it draws, r12 = our copy. Returns the one to use in r3.
 void hook_FpvRenderCamera(PPCInterpreter* cpu) {
     cpu->returnToCaller();
     const uint32_t in = cpu->gpr[3];
     const uint32_t out = cpu->gpr[12];
     std::scoped_lock lock(s_mutex);
-    if (!cameraIsOurs()) {
+    helpLoading(in);
+    if (!inFlight()) {
         return;
     }
     std::memcpy(cemu::memoryBase + out, cemu::memoryBase + in, kLookAtSize);
+    if (const uint32_t projection = cemu::readU32(cpu->gpr[11] + kLayerProjection); cemu::isHeapPointer(projection)) {
+        const float nearest = cemu::readFloat(projection + kProjectionNear), farthest = cemu::readFloat(projection + kProjectionNear + 4);
+        const float fieldOfView = cemu::readFloat(projection + kProjectionNear + 8);
+        if (nearest > 0.001f && farthest > nearest * 2 && farthest < 1e7f && fieldOfView > 0.3f && fieldOfView < 2.2f) {
+            s_nearest = nearest;
+            s_farthest = farthest;
+            s_fieldOfView = fieldOfView;
+        }
+    }
 
     // View matrix, 3 rows of 4: the camera looks along -Z.
-    s_rendered = { s_view, s_body };
+    s_rendered = { s_view, s_body, s_shown };
     const Vec3 rows[3] = { s_view.right(), s_view.up, -s_view.fwd };
     for (uint32_t i = 0; i < 3; ++i) {
         cemu::writeVec3(out + i * 16, rows[i]);
@@ -1088,9 +1665,45 @@ void hook_FpvRenderCamera(PPCInterpreter* cpu) {
 }
 }
 
+namespace {
+bool s_compatible = true; // with this Cemu
+std::vector<Menu::Line> s_notice;
+Clock::time_point s_noticeEnd;
+
+void notice(const wchar_t* title, std::initializer_list<const wchar_t*> texts, int seconds) {
+    s_notice = { { Menu::Style::Title, title, {} } };
+    for (const wchar_t* text : texts) s_notice.push_back({ Menu::Style::Text, text, {} });
+    s_noticeEnd = Clock::now() + std::chrono::seconds(seconds);
+}
+
+// Says that the mod is there, and why F7 does nothing. Needs nothing from the graphic pack.
+void pollNotices() {
+    static bool started = false, flyKey = false;
+    if (!std::exchange(started, true)) {
+        if (s_compatible) notice(L"BOTW FPV " BOTWFPV_VERSION L" is running", { L"F7: launch the drone, once Link is on screen", L"F6: options", L"F9: record a video" }, 12);
+        else notice(L"BOTW FPV can't run", { L"This version of Cemu isn't supported.", L"The mod is made for Cemu 2.6." }, 30);
+    }
+    if (!pressed(VK_F7, flyKey) || !s_compatible) return;
+    if (loading()) s_launchAsked = true; // lands as soon as the game goes on
+    if (inFlight() || Clock::now() - s_lastTick < std::chrono::seconds(1)) return;
+    if (s_lastTick == Clock::time_point{}) {
+        logLine("F7, but the game never called the mod: graphic pack off, or no save loaded yet");
+        notice(L"The drone can't take off yet", { L"Load your save first.", L"Link is already on screen? The graphic pack is off:", L"in Cemu, Options > Graphic packs, tick \"FPV Drone\"",
+            L"(Breath of the Wild > Mods), then restart the game." }, 12);
+    } else {
+        notice(L"The drone can't take off now", { L"Go back to the game first." }, 4);
+    }
+}
+}
+
 std::vector<Menu::Line> pollMenu() {
     std::scoped_lock lock(s_mutex);
-    static bool toggleKey = false;
+    pollNotices();
+    pollSounds();
+    static bool toggleKey = false, recordKey = false;
+    if (pressed(VK_F9, recordKey)) {
+        s_recordWish = RadioActions::Wish::Swap;
+    }
     if (pressed(VK_F6, toggleKey)) {
         s_menu.key(Menu::Key::Toggle);
     }
@@ -1107,6 +1720,7 @@ std::vector<Menu::Line> pollMenu() {
     lastPicture = picture;
     if (RadioMap learnt; s_menu.takeRadio(learnt)) {
         s_radioMap = learnt;
+        s_radioMap.useDjiButtons(radio.vendor, radio.product);
         s_radioReady = learnt.complete();
         s_radioActions.forget();
         logLine("Radio set up%s", learnt.save(radioFile(radio).c_str()) ? "" : ", but it could not be saved");
@@ -1115,7 +1729,10 @@ std::vector<Menu::Line> pollMenu() {
         saveSettings();
     }
     if (!s_menu.open()) {
-        return {};
+        if (loading() && picture - s_lastTick > std::chrono::seconds(1)) {
+            return { { Menu::Style::Title, L"Loading the world", {} }, { Menu::Style::Text, L"The drone goes on in a moment.", {} } };
+        }
+        return Clock::now() < s_noticeEnd ? s_notice : std::vector<Menu::Line>{};
     }
     static Clock::time_point lastStatus;
     const auto now = Clock::now();
@@ -1136,9 +1753,31 @@ std::vector<Menu::Line> pollMenu() {
     return s_menu.lines();
 }
 
+RadioActions::Wish takeRecordWish() {
+    std::scoped_lock lock(s_mutex);
+    return std::exchange(s_recordWish, RadioActions::Wish::None);
+}
+
+void recordingStarted() {
+    logLine("Records a video");
+    sounds().play(Cue::RecordStart);
+}
+
+void recordingEnded(const std::wstring& path, const std::string& error) {
+    std::scoped_lock lock(s_mutex);
+    sounds().play(error.empty() ? Cue::RecordStop : Cue::BombRefused);
+    if (error.empty()) {
+        logLine("Video saved");
+        notice(L"Video saved", { L"In your Videos folder:", path.substr(path.find_last_of(L'\\', path.find_last_of(L'\\') - 1) + 1).c_str() }, 6);
+    } else {
+        logLine("No video: %s", error.c_str());
+        notice(L"The video could not be saved", { L"See BotwFpv.log." }, 6);
+    }
+}
+
 bool pollHud(HudData& out) {
     std::scoped_lock lock(s_mutex);
-    if (!cameraIsOurs() || s_follower.returning() || s_menu.open() || !s_settings.display) {
+    if (!inFlight() || s_follower.returning() || s_menu.open() || !s_settings.display) {
         return false;
     }
     const Vec3 velocity = s_drone.velocity();
@@ -1148,11 +1787,18 @@ bool pollHud(HudData& out) {
     out.acro = s_settings.acro;
     out.chase = s_settings.chase;
     out.realistic = s_settings.realistic;
+    out.cameraTilt = s_settings.cameraTilt;
     out.power = s_drone.motors();
     out.stunned = s_settings.realistic ? s_drone.stunned() : 0;
     out.struck = s_struck;
     out.atEdge = s_atEdge;
-    out.topSpeed = s_drone.frame().topSpeed * s_settings.flightSpeed / 100.0f; // full forward, level
+    const bool pad = Clock::now() - s_padTime < std::chrono::milliseconds(250);
+    out.input = s_source.radio() ? HudData::Input::Radio : pad ? HudData::Input::Pad : HudData::Input::Keyboard;
+    for (int i = 0; i < 2; ++i) out.bombs[i] = s_bombs[i].state;
+    out.laser = s_drone.frame().laser;
+    out.charge = s_laser.charge;
+    out.cooling = s_laser.cooling;
+    out.topSpeed = s_drone.frame().topSpeed * (s_drone.piloted() ? 1 : s_settings.flightSpeed / 100.0f); // full forward, level
     out.climb = velocity.y;
     out.aboveGround = s_airflow.ground() >= 0;
     out.altitude = out.aboveGround ? s_airflow.ground() : s_shown.pos.y - s_takeOffPose.pos.y;
@@ -1170,9 +1816,29 @@ bool pollHud(HudData& out) {
     return true;
 }
 
+bool pollAim(AimData& out) {
+    std::scoped_lock lock(s_mutex);
+    if (!inFlight() || s_follower.returning() || s_menu.open() || !s_drone.frame().laser) {
+        return false;
+    }
+    const DronePose &view = s_rendered.view, &eye = s_rendered.eye;
+    const auto seen = [&](Vec3 at) {
+        const Vec3 away = at - view.pos;
+        return Vec3{ dot(away, view.right()), dot(away, view.up), dot(away, view.fwd) };
+    };
+    out.target = seen(eye.pos + eye.fwd * (s_laser.distance > 0 ? s_laser.distance : Laser::kReach));
+    out.muzzle = seen(muzzle(s_rendered.body, kDrawnSize));
+    out.fieldOfView = s_fieldOfView;
+    out.distance = s_laser.distance;
+    out.charge = s_laser.charge;
+    out.cooling = s_laser.cooling;
+    out.chase = s_settings.chase;
+    return true;
+}
+
 bool pollDrone(DroneView& out) {
     std::scoped_lock lock(s_mutex);
-    if (!cameraIsOurs() || s_follower.returning() || !s_settings.chase) {
+    if (!inFlight() || s_follower.returning() || !s_settings.chase) {
         return false;
     }
     static Clock::time_point last;
@@ -1183,7 +1849,10 @@ bool pollDrone(DroneView& out) {
     out.model = s_settings.model;
     out.drone = s_rendered.body;
     out.camera = s_rendered.view;
+    out.size = kDrawnSize;
     out.fieldOfView = s_fieldOfView;
+    out.nearest = s_nearest;
+    out.farthest = s_farthest;
     out.motors = s_drone.motors();
     out.turned = turned;
     out.ground = s_airflow.ground();
@@ -1199,11 +1868,14 @@ void installHooks() {
         logLine("BOTW FPV " BOTWFPV_VERSION);
         if (!cemu::init()) {
             logLine("This program isn't a compatible Cemu, nothing installed");
+            s_compatible = false;
             return;
         }
         cemu::registerHle("hook_FpvTick", hook_FpvTick);
         s_settings.load(besideDll(L"BotwFpv.ini").c_str());
         cemu::registerHle("hook_FpvPad", hook_FpvPad);
+        cemu::registerHle("hook_FpvBombs", hook_FpvBombs);
+        cemu::registerHle("hook_FpvRam", hook_FpvRam);
         cemu::registerHle("hook_FpvWeather", hook_FpvWeather);
         cemu::registerHle("hook_FpvSense", hook_FpvSense);
         cemu::registerHle("hook_FpvSenseEye", hook_FpvSenseEye);
@@ -1215,6 +1887,7 @@ void installHooks() {
         cemu::registerHle("hook_FpvGameplayCamera", hook_FpvGameplayCamera);
         cemu::registerHle("hook_FpvRenderCamera", hook_FpvRenderCamera);
         startRadio();
+        startSounds(logLine);
         logLine("Hooks registered");
     });
 }

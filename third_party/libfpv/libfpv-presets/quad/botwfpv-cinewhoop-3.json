@@ -1,0 +1,66 @@
+{
+    "version":  1,
+    "name":  "BOTW FPV Cinewhoop (3\")",
+    "fileName":  "botwfpv-cinewhoop-3",
+    "buildIn":  true,
+    "description":  "3\" cinewhoop made for BOTW FPV from the parts libfpv ships: props in ducts, about 350 g ready to fly, slow and steady.",
+    "frameDragArea":  {
+                          "x":  0.013,
+                          "y":  0.012,
+                          "z":  0.013
+                      },
+    "frameDragConstant":  1.2000000476837159,
+    "mass":  0.165,
+    "invInertia":  {
+                       "x":  900,
+                       "y":  500,
+                       "z":  900
+                   },
+    "gyroBaseNoiseAmp":  0.005,
+    "gyrobaseNoiseFreq":  333.0,
+    "frameHarmonic1Amp":  0.0,
+    "frameHarmonic1Freq":  0.0,
+    "frameHarmonic2Amp":  0.0,
+    "frameHarmonic2Freq":  0.0,
+    "minPropWashSpeed":  1.0,
+    "maxPropWashSpeed":  8.0,
+    "propWashAngleOfAttack":  0.15000000596046449,
+    "propWashFactor":  1.0,
+    "maxGroundEffectDist":  0.2199999988079071,
+    "motor1Pos":  {
+                      "x":  0.048590000718832019,
+                      "y":  0.004999999888241291,
+                      "z":  -0.05663000047206879
+                  },
+    "motor2Pos":  {
+                      "x":  0.04862000048160553,
+                      "y":  0.004999999888241291,
+                      "z":  0.056779999285936359
+                  },
+    "motor3Pos":  {
+                      "x":  -0.048590000718832019,
+                      "y":  0.004999999888241291,
+                      "z":  -0.05663000047206879
+                  },
+    "motor4Pos":  {
+                      "x":  -0.04862000048160553,
+                      "y":  0.004999999888241291,
+                      "z":  0.056779999285936359
+                  },
+    "motorVariance":  {
+                          "x":  0.9700000286102295,
+                          "y":  0.9800000190734863,
+                          "z":  0.9649999737739563,
+                          "w":  1.0099999904632569
+                      },
+    "motor":  "AK 1407 3600kV",
+    "propeller":  "SProp 3x4x3",
+    "battery":  "SHL 4s 850mah",
+    "vtx":  "25mW analog vtx",
+    "camera":  {
+                   "model":  "Caddx Ant"
+               },
+    "soundMaxRpm":  36000.0,
+    "rotorDragFactor":  0.8,
+    "ductThrustGain":  0.3
+}

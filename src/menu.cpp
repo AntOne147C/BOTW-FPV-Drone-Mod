@@ -9,11 +9,15 @@ std::vector<Menu::Item> Menu::items() const {
         return { Item::Drone, Item::View, Item::Mode, Item::Collisions, Item::Weather, Item::Enemies, Item::More };
     }
     // Only what the drone and the flight mode in use need.
-    std::vector<Item> out{ Item::Speed, Item::Camera };
-    if (!airframeOf(m_settings.model).assisted) {
+    std::vector<Item> out;
+    const bool assisted = airframeOf(m_settings.model).assisted;
+    if (!assisted) out.push_back(Item::Flight);
+    if (assisted || !m_settings.betaflight || noBetaflight) out.push_back(Item::Speed);
+    out.push_back(Item::Camera);
+    if (!assisted) {
         out.push_back(m_settings.acro ? Item::Rate : Item::Tilt);
     }
-    out.insert(out.end(), { Item::Effect, Item::Display, Item::Link, Item::Throttle, Item::Radio, Item::Calibrate });
+    out.insert(out.end(), { Item::Ramming, Item::Effect, Item::Display, Item::Sounds, Item::Link, Item::Throttle, Item::Radio, Item::Calibrate });
     if (m_settings.sticks.calibrated()) {
         out.push_back(Item::Reset);
     }
@@ -106,12 +110,15 @@ void Menu::change(Item item, int step) {
             if (airframeOf(s.model).assisted) return;
             s.acro = !s.acro;
             break;
+        case Item::Flight: s.betaflight = !s.betaflight; break;
         case Item::Speed: s.flightSpeed += step * 10; break;
         case Item::Camera: s.cameraTilt += step * 5; break;
         case Item::Tilt: s.maxTilt += step * 5; break;
         case Item::Rate: s.maxRate += step * 50; break;
+        case Item::Ramming: s.ramming = !s.ramming; break;
         case Item::Effect: s.weatherEffect += step * 25; break;
         case Item::Display: s.display = !s.display; break;
+        case Item::Sounds: s.sounds += step * 10; break;
         case Item::Link: s.linkFollows = !s.linkFollows; break;
         case Item::Throttle: s.realThrottle = !s.realThrottle; break;
         case Item::More: if (step > 0) accept(item); return;
@@ -152,7 +159,7 @@ bool Menu::takeChanged() {
 
 static const wchar_t* labelOf(int item) {
     static const wchar_t* const labels[] = { L"Drone", L"View", L"Flight mode", L"Collisions", L"Weather", L"Enemies",
-        L"More settings", L"Flight speed", L"Camera tilt", L"Maximum tilt", L"Rotation speed", L"Weather effect on the drone", L"Flight display",
+        L"More settings", L"Flight model", L"Flight speed", L"Camera tilt", L"Maximum tilt", L"Rotation speed", L"Ramming enemies", L"Weather effect on the drone", L"Flight display", L"Drone sounds",
         L"Link follows the drone", L"Throttle", L"FPV radio", L"Calibrate the sticks", L"Forget the calibration" };
     return labels[item];
 }
@@ -167,12 +174,15 @@ std::wstring Menu::value(Item item) const {
         case Item::Enemies: return s.enemies == Enemies::Ignore ? L"Ignore it" : s.enemies == Enemies::Curious ? L"Curious" : L"Attack it";
         case Item::Collisions: return s.realistic ? L"Realistic" : L"Simple";
         case Item::Mode: return airframeOf(s.model).assisted ? L"GPS" : s.acro ? L"Acro" : L"Angle";
+        case Item::Flight: return s.betaflight ? L"Betaflight" : L"Simple";
         case Item::Speed: return number(s.flightSpeed, L" %");
         case Item::Camera: return number(s.cameraTilt, L"°");
         case Item::Tilt: return number(s.maxTilt, L"°");
         case Item::Rate: return number(s.maxRate, L"°/s");
+        case Item::Ramming: return s.ramming ? L"Hurts them" : L"Harmless";
         case Item::Effect: return s.weatherEffect ? number(s.weatherEffect, L" %") : L"Off";
         case Item::Display: return s.display ? L"On" : L"Off";
+        case Item::Sounds: return s.sounds ? number(s.sounds, L" %") : L"Off";
         case Item::Link: return s.linkFollows ? L"Yes" : L"No";
         case Item::Throttle: return s.realThrottle ? L"Real" : L"Centre hovers";
         case Item::Radio: return !m_radio.connected ? L"Not plugged in" : m_radioReady ? L"Ready" : L"To set up";
@@ -203,20 +213,26 @@ std::wstring Menu::describe(Item item) const {
             return airframeOf(s.model).assisted ? L"This drone always holds its height and its place. The other ones can do Acro."
                 : s.acro ? L"Real freestyle: it keeps its tilt when you let go. A switches in flight."
                           : L"It levels itself when you let go of the stick. A switches in flight.";
+        case Item::Flight:
+            return !s.betaflight ? L"The mod's own model: a bit easier, and its speed can be changed."
+                : noBetaflight ? L"Betaflight can't start: the simple model flies. See BotwFpv.log."
+                               : L"The firmware of real FPV drones, with the physics of libfpv.";
         case Item::Speed: return L"100 % is the real drone. It hovers the same way at every speed.";
-        case Item::Camera: return L"Tilt it up to fly fast and still see ahead. D-pad up / down in flight, seen from the drone.";
-        case Item::More: return L"Speed, handling, wind, display, Link, throttle, FPV radio, stick calibration.";
+        case Item::Camera: return L"Up to fly fast and still see ahead, below 0 to look down. D-pad up / down in flight, seen from the drone.";
+        case Item::More: return L"Speed, handling, ramming, wind, display, sounds, Link, throttle, FPV radio, stick calibration.";
         case Item::Tilt: return L"In Angle mode, how far it leans with the stick held all the way.";
         case Item::Rate: return L"In Acro mode, how fast it turns with the stick held all the way.";
+        case Item::Ramming: return L"Fly into an enemy to hurt it. The heavier and faster the drone, the harder the blow.";
         case Item::Effect: return L"How hard wind and rain push the drone.";
         case Item::Display: return L"Speed, height, weather, wind and the state of the drone, around the screen.";
+        case Item::Sounds: return L"Motors, wind, crashes and beeps. The sounds of the game stay the same.";
         case Item::Link: return L"Needed to fly far away. He goes back to his place at the end.";
         case Item::Throttle:
             return s.realThrottle ? L"Stick down: motors idle. Up: full power. For radios whose stick stays where you leave it."
                                   : L"The drone holds its height when the stick is in the middle. For pads.";
         case Item::Radio:
             return !m_radio.connected ? L"Plug in a DJI RC 3, RadioMaster, TBS, Jumper... by USB, as a joystick."
-                : m_radio.name + (m_radioReady ? L". A / Enter: set up its sticks and switches again." : L". A / Enter: set up its sticks and switches.");
+                : m_radio.name + (m_radioReady ? L". A / Enter: choose its switches (launch, mode, view...) and sticks." : L". A / Enter: set up its sticks and switches (launch, mode, view...).");
         case Item::Calibrate: return L"For the pad. Do this if the drone doesn't lean as far in every direction.";
         case Item::Reset: return L"Go back to the sticks as Cemu gives them.";
     }
@@ -235,7 +251,10 @@ void Menu::addRadioSetup(std::vector<Line>& out) const {
     } else {
         const wchar_t* asks[] = { L"", L"Push the throttle all the way up", L"Turn right: yaw stick to the right", L"Go forward: pitch stick up",
             L"Lean right: roll stick to the right", L"Switch or button to launch and land", L"Switch or button for Angle / Acro",
-            L"Switch or button to recover after a crash", L"Switch or button to change the view" };
+            L"Switch or button to recover after a crash", L"Switch or button to change the view",
+            L"Switch or button for the round bomb", L"Switch or button for the cube bomb",
+            L"Switch or button to tilt the camera up", L"Switch or button to tilt the camera down", L"Switch or button to record a video",
+            L"Switch or button for the laser of the Sheikah drone" };
         text(asks[static_cast<int>(step)]);
         text(m_setup.canSkip() ? L"Flip it, or press it and let go." : L"and hold it for a moment.");
     }

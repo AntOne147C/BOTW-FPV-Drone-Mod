@@ -98,6 +98,37 @@ static void testValues() {
     rc3.axes[2] = -1;   // left stick, down
     rc3.axes[3] = -0.5f;
     check(same(RadioMap::usual().read(rc3), { -1, -0.49f, 1, 0.49f }), "the DJI RC 3 flies without setup");
+
+    using Wish = RadioActions::Wish;
+    RadioMap arm = RadioMap::usual(), other = RadioMap::usual(), chosen = RadioMap::usual();
+    arm.useDjiButtons(0x2CA3, 0x1021);
+    other.useDjiButtons(0x1209, 0x4F54);
+    chosen.switches[RadioMap::View].button = 3;
+    chosen.useDjiButtons(0x2CA3, 0x1021);
+    RadioActions actions;
+    actions.update(arm, rc3);
+    rc3.buttons = 1 << 3;
+    actions.update(arm, rc3);
+    const bool pressed = actions.wish(RadioMap::Launch) == Wish::Swap;
+    actions.update(arm, rc3);
+    const bool held = actions.wish(RadioMap::Launch) == Wish::None;
+    rc3.buttons = 0;
+    actions.update(arm, rc3);
+    check(pressed && held && actions.wish(RadioMap::Launch) == Wish::None && !other.switches[RadioMap::Launch].used()
+        && !chosen.switches[RadioMap::Launch].used(), "its ARM button launches and lands, unless it has another use");
+    rc3.buttons = 1 << 6; // left switch down
+    actions.update(arm, rc3);
+    const bool down = actions.held(RadioMap::TiltDown) && actions.wish(RadioMap::TiltDown) == Wish::Swap && !actions.held(RadioMap::TiltUp);
+    actions.update(arm, rc3);
+    const bool still = actions.held(RadioMap::TiltDown) && actions.wish(RadioMap::TiltDown) == Wish::None;
+    rc3.buttons = 1 << 7;
+    actions.update(arm, rc3);
+    const bool up = !actions.held(RadioMap::TiltDown) && actions.held(RadioMap::TiltUp);
+    actions.forget();
+    RadioActions fresh;
+    fresh.update(arm, rc3);
+    fresh.update(arm, rc3);
+    check(down && still && up && !fresh.held(RadioMap::TiltUp), "its left switch tilts the camera, but not where it was at the start");
 }
 
 static void testSetup(const char* directory) {
@@ -122,6 +153,9 @@ static void testSetup(const char* directory) {
         if (directory && &fake == fakes) saveBmp(paintPanel(menu.lines(), 1080), (std::string(directory) + "\\radio0.bmp").c_str());
         menu.key(Menu::Key::Accept);
         menu.key(Menu::Key::Accept); // sticks can't be skipped
+        int three = 0;               // tilt: both ends of a switch with three positions, on an axis nothing uses
+        while (three == fake.throttle || three == fake.yaw || three == fake.pitch || three == fake.roll) ++three;
+        fake.state.axes[three] = 0;
         learn(menu, fake, directory && &fake == fakes ? directory : nullptr);
         const int free = 7;          // an axis no fake uses for a stick
         fake.state.axes[free] = 1;   // launch: a switch that stays
@@ -136,6 +170,25 @@ static void testSetup(const char* directory) {
         wait(menu, fake.state, 0.3f);
         fake.state.buttons = 0;
         wait(menu, fake.state, 1.5f);
+        fake.state.buttons = 1 << 10; // round bomb
+        wait(menu, fake.state, 0.3f);
+        fake.state.buttons = 0;
+        wait(menu, fake.state, 1.5f);
+        menu.key(Menu::Key::Accept); // cube bomb: none
+        wait(menu, fake.state, 0.1f);
+        fake.state.axes[three] = 1; // tilt up
+        wait(menu, fake.state, 1.5f);
+        fake.state.axes[three] = 0;
+        wait(menu, fake.state, 0.5f);
+        fake.state.axes[three] = -1;
+        wait(menu, fake.state, 1.5f);
+        fake.state.axes[three] = 0;
+        menu.key(Menu::Key::Accept); // video: none
+        wait(menu, fake.state, 0.1f);
+        fake.state.buttons = 1 << 12; // laser
+        wait(menu, fake.state, 0.3f);
+        fake.state.buttons = 0;
+        wait(menu, fake.state, 1.5f);
         RadioMap map, read;
         const bool learnt = menu.takeRadio(map) && !menu.takeRadio(map) && map.complete();
         check(learnt, "the radio is learnt by moving its sticks");
@@ -146,7 +199,15 @@ static void testSetup(const char* directory) {
         }
         check(right, "every stick does the right thing, both ways");
         check(map.switches[RadioMap::Launch].axis == free && map.switches[RadioMap::Launch].stays && map.switches[RadioMap::Mode].button == 4
-            && !map.switches[RadioMap::Mode].stays && !map.switches[RadioMap::Recover].used() && map.switches[RadioMap::View].button == 9, "switches and buttons too");
+            && !map.switches[RadioMap::Mode].stays && !map.switches[RadioMap::Recover].used() && map.switches[RadioMap::View].button == 9
+            && map.switches[RadioMap::RoundBomb].button == 10 && !map.switches[RadioMap::CubeBomb].used()
+            && map.switches[RadioMap::Laser].button == 12, "switches and buttons too");
+        const auto tilts = [&](float value) {
+            fake.state.axes[three] = value;
+            return (map.switches[RadioMap::TiltUp].on(fake.state) ? 1 : 0) - (map.switches[RadioMap::TiltDown].on(fake.state) ? 1 : 0);
+        };
+        const bool ends = tilts(1) == 1 && tilts(-1) == -1 && tilts(0) == 0;
+        check(ends && !map.switches[RadioMap::Record].used(), "one switch tilts the camera both ways");
         const wchar_t* path = L"radio_test.ini";
         fake.move({ 0.3f, 0.6f, -0.2f, -0.9f });
         check(map.save(path) && read.load(path) && same(read.read(fake.state), map.read(fake.state)) && read.switches[RadioMap::Launch].stays, "and it is remembered");

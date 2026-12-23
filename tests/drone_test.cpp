@@ -377,6 +377,8 @@ static void testStrikes() {
         check(centre > 0 && beside == 0, "arrows hit or miss, whatever the frame rate");
     }
     check(length(pushOf(Attack::Blade, { 15, 0, 0 })) > 14 && length(pushOf(Attack::Arrow, { 60, 0, 0 })) > 10, "blows are hard");
+    check(ramDamage(0.65f, 3) == 0 && ramDamage(0.65f, 15) >= 2 && ramDamage(0.65f, 42) >= 13 && ramDamage(0.025f, 15) == 1 && ramDamage(0.95f, 400) == 30,
+        "ramming hurts more when fast and heavy");
 
     Drone d = hovering({}, FlightMode::Angle);
     d.realistic = true;
@@ -468,6 +470,16 @@ static void testFollower() {
         check(follower.takeMove(feet) && length(feet - home) < 0.2f && !follower.away(), "Link is back exactly in his place");
         follower.beginStep(home, home + Vec3{ 50, 10, 0 }, 1);
         check(!follower.nextRay(ray), "Link doesn't hop back and forth at the edge");
+        follower.beginStep(home, home + Vec3{ 20, 5, 0 }, 1);
+        check(!follower.nextRay(ray) && !follower.away(), "near his place Link stays there, visible");
+        follower.hunted();
+        follower.beginStep(home, home + Vec3{ 20, 5, 0 }, 1);
+        follower.rayResult(follower.nextRay(ray), home + Vec3{ 20, 0, 0 });
+        check(follower.takeMove(feet) && follower.away(), "hunted, the drone has Link right below");
+        follower.beginStep(home + Vec3{ 20, 0, 0 }, home + Vec3{ 20, 5, 0 }, LinkFollower::kHuntTime);
+        follower.beginStep(home + Vec3{ 20, 0, 0 }, home + Vec3{ 20, 5, 0 }, 1);
+        follower.rayResult(follower.nextRay(ray), home);
+        check(follower.takeMove(feet) && !follower.away(), "the hunt over, Link is back and visible");
 
         // Landing far away: small steps, then held until the ground is loaded.
         follower.beginStep(home, home + Vec3{ 3000, 100, 500 }, 1);
@@ -496,6 +508,8 @@ static void testFollower() {
 int testOptions(); // options_test.cpp
 int testModels();  // model_test.cpp
 int testRadio();   // radio_test.cpp
+int testBetaflight(); // betaflight_test.cpp
+int testMedia();      // media_test.cpp
 
 int main() {
     testFlight();
@@ -507,6 +521,8 @@ int main() {
     s_failures += testOptions();
     s_failures += testModels();
     s_failures += testRadio();
+    s_failures += testBetaflight();
+    s_failures += testMedia();
     std::printf("%d failure(s)\n", s_failures);
     return s_failures != 0;
 }

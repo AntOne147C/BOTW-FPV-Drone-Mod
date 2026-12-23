@@ -17,6 +17,19 @@ Changes: hidden parts removed, simplified, textures turned into plain colors, so
 got other propellers. Made with `tools/import-models.ps1`. The authors do not endorse this mod.
 DJI, Avata and Mavic are trademarks of DJI, which has nothing to do with this mod.
 
+## libfpv, Betaflight and SimITL
+
+`third_party/libfpv`, `BotwFpv/layer/libfpv` in the releases, comes unchanged from
+[libfpv 1.10.0](https://github.com/hammerill/libfpv/releases/tag/v1.10.0), except for one added file:
+
+- `libfpv.dll` and `libfpv.h`, the part the mod loads: MIT, Copyright (c) 2026 libfpv contributors (`LICENSE-MIT`).
+- `libfpv-server.exe`, a separate program with [Betaflight](https://github.com/betaflight/betaflight) and
+  [SimITL](https://github.com/AJ92/SimITL), and `libfpv-presets/`: **GPL-3.0** (`LICENSE`). Their complete source code
+  is `libfpv-1.10.0-source.tar.gz`, on the release page above.
+- `libfpv-presets/quad/botwfpv-cinewhoop-3.json` was made for this mod from `vtx-slayer-one-3.json`: GPL-3.0 too.
+
+Their authors do not endorse this mod.
+
 ## BetterVR
 
 Hook addresses, the Cemu CPU state layout and several routines of

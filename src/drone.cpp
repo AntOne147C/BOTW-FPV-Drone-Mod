@@ -105,9 +105,16 @@ float Drone::control() const { return 1 - std::min(1.0f, m_stunned / kRegain); }
 Vec3 Drone::airResistance() const {
     const Vec3 through = m_vel - air.wind; // the props and the drag only know the air
     const float climb = dot(through, m_pose.up);
-    // Less drag for the same thrust: every top speed scales, hovering and handling stay the same.
-    const float airspeed = length(through) / (speed * speed);
-    return (through - m_pose.up * climb) * -(m_frame->dragSide * airspeed + m_frame->rotorDrag / speed) - m_pose.up * (climb * m_frame->dragTop * airspeed);
+    // Less drag for the same thrust: every top speed scales, hovering and handling stay the same. Faster than
+    // the real drone, that only holds while it pushes ahead: once let go, the air slows it like the real one.
+    const float moving = length(through);
+    float share = speed;
+    if (speed > 1 && !m_frame->assisted) {
+        const float push = std::clamp(climb / std::max(moving, 0.1f) * 3, 0.0f, 1.0f) * std::min(1.0f, m_motors / hoverPower(*m_frame));
+        share = 1 + (speed - 1) * push;
+    }
+    const float airspeed = moving / (share * share);
+    return (through - m_pose.up * climb) * -(m_frame->dragSide * airspeed + m_frame->rotorDrag / share) - m_pose.up * (climb * m_frame->dragTop * airspeed);
 }
 
 // Acceleration at full power, along its up axis. Air already moving through the props leaves less to push.
@@ -183,11 +190,25 @@ void Drone::integrate(const Sticks& in, float dt) {
     m_vel = m_vel + acceleration * dt;
 }
 
+bool Drone::letPilotFly(const Sticks& sticks, float dt) {
+    Motion motion{ m_pose.fwd, m_pose.up, m_vel, spin(), m_motors };
+    if (!pilot || m_frame->assisted || m_stunned > 0 || dt <= 0 || !pilot->step(*this, sticks, dt, motion)) {
+        return false;
+    }
+    m_pose.fwd = motion.fwd;
+    m_pose.up = motion.up;
+    m_vel = motion.vel - Vec3{ 0, kRainPush * air.rain * dt, 0 };
+    m_motors = motion.motors;
+    setSpin(motion.spin, 1e6f);
+    return true;
+}
+
 void Drone::beginStep(const Sticks& sticks, float dt) {
     m_impact = 0;
     const int steps = std::max(1, static_cast<int>(std::ceil(dt / kSubstep)));
     const Vec3 before = m_vel;
-    for (int i = 0; i < steps; ++i) {
+    m_piloted = letPilotFly(sticks, dt);
+    for (int i = 0; i < steps && !m_piloted; ++i) {
         integrate(sticks, dt / steps);
     }
     if (!isFinite(m_vel) || !isFinite(m_pose.fwd) || !isFinite(m_pose.up)) {
