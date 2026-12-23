@@ -1,0 +1,7 @@
+#include "models.h"
+
+MESH_CINEWHOOP RCDATA "models/cinewhoop.mesh"
+MESH_FREESTYLE RCDATA "models/freestyle.mesh"
+MESH_RACER RCDATA "models/racer.mesh"
+MESH_LONG_RANGE RCDATA "models/longrange.mesh"
+MESH_CAMERA_DRONE RCDATA "models/cameradrone.mesh"

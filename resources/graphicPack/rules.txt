@@ -1,0 +1,7 @@
+[Definition]
+titleIds = 00050000101C9300,00050000101C9400,00050000101C9500
+name = FPV Drone
+path = "The Legend of Zelda: Breath of the Wild/Mods/FPV Drone"
+description = Fly an FPV drone in Hyrule. Start Cemu with BOTW-FPV.bat, then press F7 in game.||Does nothing when Cemu is started normally.
+version = 7
+default = 1

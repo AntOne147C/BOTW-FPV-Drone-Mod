@@ -1,0 +1,17 @@
+/build/
+/dist/
+/.vs/
+*.log
+BotwFpv.ini
+
+# Never publish game files
+*.rpx
+*.rpl
+*.wua
+*.wud
+*.wux
+*.pack
+*.sbfres
+*.sbactorpack
+*.hkrb
+*.hksc
