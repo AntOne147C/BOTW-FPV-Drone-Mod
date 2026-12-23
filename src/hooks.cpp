@@ -336,9 +336,13 @@ const char* activeEvent() {
     return cemu::isHeapPointer(event) ? gameString(cemu::readU32(event + kEventName)) : nullptr;
 }
 
-// The front of the drone, where the beam comes out
 // The pupil of the Sheikah drone
 Vec3 muzzle(const DronePose& body, float size) { return body.pos + (body.fwd * 0.076f + body.up * 0.0305f) * size; }
+
+// Where the beam and the red light before it come from: the drone as it is drawn or, from inside, just under the picture.
+Vec3 beamStart(const DronePose& body, const DronePose& eye) {
+    return s_settings.chase ? muzzle(body, kDrawnSize) : eye.pos + eye.fwd * 0.8f - eye.up * 0.5f;
+}
 
 // Does this link between actors lead to Link?
 bool linksToPlayer(uint32_t link) {
@@ -1047,27 +1051,27 @@ void writeBombPlace(uint32_t matrix) {
     }
 }
 
-// The nose of the drone as it is drawn. From inside, just under the picture.
-Vec3 beamStart() {
-    if (s_settings.chase) return muzzle(s_drone.pose(), kDrawnSize);
-    const DronePose eye = s_drone.cameraPose();
-    return eye.pos + eye.fwd * 0.8f - eye.up * 0.5f;
+
+// The game shows what it is told here two steps later: where the drone will be by then.
+DronePose soon(DronePose pose) {
+    pose.pos = pose.pos + s_drone.velocity() * (2 * s_dt);
+    return pose;
 }
 
 // The trail stays tied to the nose, or a fast drone would leave it behind.
-void holdBeamTail() {
+void holdBeamTail(Vec3 start) {
     if (s_laser.beam == 0) return;
     if (Clock::now() - s_laser.shot > std::chrono::milliseconds(2500) || cemu::readU32(s_laser.beam + kActorVtable) != kBeamVtable) {
         s_laser.beam = 0;
         return;
     }
-    cemu::writeVec3(s_laser.beam + kBeamTail, beamStart());
+    cemu::writeVec3(s_laser.beam + kBeamTail, start);
 }
 
 // Where the beam starts and goes: its third axis points at what the camera has in the middle of its picture.
 void writeBeamPlace(uint32_t matrix) {
-    const DronePose eye = s_drone.cameraPose();
-    const Vec3 from = beamStart(), at = eye.pos + eye.fwd * (s_laser.distance > 0 ? s_laser.distance : Laser::kReach);
+    const DronePose eye = soon(s_drone.cameraPose());
+    const Vec3 from = beamStart(soon(s_drone.pose()), eye), at = eye.pos + eye.fwd * (s_laser.distance > 0 ? s_laser.distance : Laser::kReach);
     const Vec3 ahead = length(at - from) > 1 ? normalize(at - from) : eye.fwd; // too close, it would go sideways
     const Vec3 side = normalize(cross(std::fabs(ahead.y) < 0.95f ? Vec3{ 0, 1, 0 } : Vec3{ 1, 0, 0 }, ahead)), up = cross(ahead, side);
     const Vec3 rows[3] = { { side.x, up.x, ahead.x }, { side.y, up.y, ahead.y }, { side.z, up.z, ahead.z } };
@@ -1173,7 +1177,7 @@ void hook_FpvBombs(PPCInterpreter* cpu) {
         return;
     }
     s_bombsSeen = Clock::now();
-    holdBeamTail();
+    holdBeamTail(beamStart(soon(s_drone.pose()), soon(s_drone.cameraPose())));
     if (const uint32_t made = cemu::readU32(block + kBeamActor)) {
         cemu::writeU32(block + kBeamActor, 0);
         s_laser.ready = false;
@@ -1653,6 +1657,7 @@ void hook_FpvRenderCamera(PPCInterpreter* cpu) {
 
     // View matrix, 3 rows of 4: the camera looks along -Z.
     s_rendered = { s_view, s_body, s_shown };
+    holdBeamTail(beamStart(s_body, s_shown)); // the drone moved since the game last asked
     const Vec3 rows[3] = { s_view.right(), s_view.up, -s_view.fwd };
     for (uint32_t i = 0; i < 3; ++i) {
         cemu::writeVec3(out + i * 16, rows[i]);
@@ -1827,7 +1832,7 @@ bool pollAim(AimData& out) {
         return Vec3{ dot(away, view.right()), dot(away, view.up), dot(away, view.fwd) };
     };
     out.target = seen(eye.pos + eye.fwd * (s_laser.distance > 0 ? s_laser.distance : Laser::kReach));
-    out.muzzle = seen(muzzle(s_rendered.body, kDrawnSize));
+    out.muzzle = seen(beamStart(s_rendered.body, eye));
     out.fieldOfView = s_fieldOfView;
     out.distance = s_laser.distance;
     out.charge = s_laser.charge;
