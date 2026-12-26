@@ -17,6 +17,7 @@ struct Sticks {
 // What the drone flies in
 struct Air {
     Vec3 wind;       // m/s
+    float lift = 0;  // m/s, the part of it that rises above a fire: the drones that hold their height let it lift them
     Vec3 twist;      // turbulence pushing on the rotations: pitch, roll, yaw in rad/s
     float rain = 0;  // 0..1, water on the props and on the frame
 };
@@ -55,6 +56,8 @@ public:
     virtual ~Pilot() = default;
     // One frame in open air, starting from `motion`. False when it can't: the simple model does it.
     virtual bool step(const Drone& drone, const Sticks& sticks, float dt, Motion& motion) = 0;
+    // The next step will be about this one: it may already be worked out, on another thread.
+    virtual void prepare(const Drone&, const Sticks&, float, const Motion&) {}
 };
 
 class Drone {
@@ -68,6 +71,8 @@ public:
     // After a crash: stops and levels out in place.
     void recover();
 
+    // What beginStep() will most likely be told soon, so that it has less to do then. Optional.
+    void prepare(const Sticks& sticks, float dt);
     // One frame: beginStep(), then while nextRay() returns true, cast the ray and call rayResult().
     void beginStep(const Sticks& sticks, float dt);
     bool nextRay(Ray& out) const;
@@ -75,6 +80,9 @@ public:
 
     // Something hit the drone: the speed it gives, and where it touched, from the centre. Before beginStep().
     void strike(Vec3 push, Vec3 at);
+    // Struck by lightning: thrown the way its nose points, on top of its speed. The air hardly slows that part: it wears
+    // off by itself. Before beginStep().
+    void bolt(float boost);
 
     // Call once the step is finished. Returns true when the drone was held at the edge.
     bool keepInside(const FlightArea& area);
@@ -120,6 +128,7 @@ private:
     const Airframe* m_frame = &airframeOf(Model::Freestyle);
     DronePose m_pose;
     Vec3 m_vel;
+    Vec3 m_surge;                                          // the part of it that lightning gave
     float m_motors = 0;                                    // 0..1, rotor speed
     float m_ratePitch = 0, m_rateRoll = 0, m_rateYaw = 0;  // rad/s: nose up, roll right, turn right
     bool m_piloted = false;

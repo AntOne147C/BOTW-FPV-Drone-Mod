@@ -93,7 +93,11 @@ void testSounds(const char* directory) {
     scene.reach = 0.18f;
     scene.speed = 35;
     listen(mixer, &scene, 0.6f, &all);
-    check(listen(mixer, &scene, 1, &all).loud > hover.loud * 1.2f, "the wind is heard at speed");
+    const float windy = listen(mixer, &scene, 1, &all).loud;
+    scene.speed = 60;
+    const float fastest = listen(mixer, &scene, 1, &all).loud;
+    std::printf("wind over the motors at hover: x %.2f at 126 km/h, x %.2f at 216 km/h\n", windy / hover.loud, fastest / hover.loud);
+    check(windy > hover.loud * 1.05f && fastest < hover.loud * 1.7f, "the wind is heard at speed, without covering the motors");
     listen(mixer, nullptr, 2, &all);
     check(listen(mixer, nullptr, 0.5f).peak < 0.002f, "silent when the game stops talking to it");
     scene.flying = false;

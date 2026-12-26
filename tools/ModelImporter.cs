@@ -48,6 +48,7 @@ public class ModelImporter {
     public List<Island> Islands = new List<Island>();
     public List<V3> PropCentres = new List<V3>();
     public string Credit;
+    public static bool Holes; // the texture was left empty in places. They are black: call FillHoles() once placed
 
     static Dictionary<string, object> Obj(object o) { return (Dictionary<string, object>)o; }
     static object Get(object o, string key) { object v; return o != null && Obj(o).TryGetValue(key, out v) ? v : null; }
@@ -185,20 +186,86 @@ public class ModelImporter {
             if (picture != null) {
                 color = new V3();
                 const int kSteps = 5;
-                int samples = 0;
+                int samples = 0, painted = 0;
                 for (int u = 0; u < kSteps; ++u) {
                     for (int v = 0; u + v < kSteps; ++v, ++samples) {
                         double s = (u + 1 / 3.0) / kSteps, t = (v + 1 / 3.0) / kSteps, r = 1 - s - t;
                         double tu = uv[a * 2] * r + uv[b * 2] * s + uv[c * 2] * t, tv = uv[a * 2 + 1] * r + uv[b * 2 + 1] * s + uv[c * 2 + 1] * t;
                         int px = Math.Min(picture[0] - 1, (int)((tu - Math.Floor(tu)) * picture[0])), py = Math.Min(picture[1] - 1, (int)((tv - Math.Floor(tv)) * picture[1]));
                         int argb = picture[2 + py * picture[0] + px];
+                        if (Holes && (argb >> 16 & 255) + (argb >> 8 & 255) + (argb & 255) < 24) continue; // black: nothing was painted there
+                        ++painted;
                         color += new V3((argb >> 16 & 255) / 255.0, (argb >> 8 & 255) / 255.0, (argb & 255) / 255.0);
                     }
                 }
-                color *= 1.0 / samples;
+                if (painted == 0) m_empty.Add(Tris.Count);
+                color *= 1.0 / Math.Max(1, painted);
             }
             color = new V3(Math.Max(color.X * srgb(factor[0]), srgb(emits[0])), Math.Max(color.Y * srgb(factor[1]), srgb(emits[1])), Math.Max(color.Z * srgb(factor[2]), srgb(emits[2])));
             Tris.Add(new Tri { A = map[a], B = map[b], C = map[c], Part = part, Color = color, Shine = 0.12 + 0.6 * (1 - rough) });
+        }
+    }
+
+    readonly List<int> m_empty = new List<int>();
+
+    static bool IsRed(V3 c) { return c.X > 0.35 && c.X > 2 * c.Y; }
+
+    // Of the head with headphones: what is black there really is, and nothing but them is. In metres, |x| from the middle.
+    enum Zone { Body, Eyes, Black, Red }
+    static Zone ZoneOf(V3 p) {
+        double x = Math.Abs(p.X) * 1000, y = p.Y * 1000, z = p.Z * 1000;
+        if (y > 70 && z > 4 && z < 35 && (x > 57 || y > 97 || (y > 88 && x > 53))) return Zone.Black; // over the head
+        double cup = Math.Pow((z - 16) / 35, 2) + Math.Pow((y - 27) / 36, 2);
+        double arm = Math.Sqrt(Math.Pow(z - 15, 2) + Math.Pow(y - 33, 2));
+        if (x > 60 && y > 71) return Zone.Black;
+        if (x > 62 && y > 56 && z > 3 && z < 30) return Zone.Red; // what holds the ears
+        if (x > 66 && y > 35 && arm > 22 && arm < 33) return Zone.Red;
+        if (cup < 1 && x > 39 + 0.25 * Math.Max(0, y)) return Zone.Black;
+        if (x > 41 + 0.22 * Math.Max(0, y) && Math.Pow((z - 14) / 38, 2) + Math.Pow((y - 27) / 37, 2) < 1) return Zone.Black; // the pads
+        if (x > 9 && x < 33 && y > 29 && y < 44 && z < -30) return Zone.Eyes;
+        return Zone.Body;
+    }
+
+    public void FillHoles() {
+        var around = new List<int>[Points.Count];
+        for (int i = 0; i < around.Length; ++i) around[i] = new List<int>();
+        for (int i = 0; i < Tris.Count; ++i) foreach (int k in new[] { Tris[i].A, Tris[i].B, Tris[i].C }) around[k].Add(i);
+        var zones = Tris.Select(t => ZoneOf((Points[t.A] + Points[t.B] + Points[t.C]) * (1 / 3.0))).ToArray();
+        var empty = new bool[Tris.Count];
+        foreach (int i in m_empty) empty[i] = true;
+        var red = new V3(0.59, 0.176, 0.18);
+        var black = new V3(0.05, 0.05, 0.055);
+        for (int i = 0; i < empty.Length; ++i) {
+            V3 c = Tris[i].Color;
+            V3 at = Points[Tris[i].A] * 1000;
+            bool skin = !empty[i] && !IsRed(c) && c.Y > 0.4 && c.Y < c.X * 0.95;
+            if (zones[i] == Zone.Body && skin && at.Y > 62 && at.Z > (at.X < 0 ? 12 : 4) && (Math.Abs(at.X) > 50 || at.Y > 92)) { Tris[i].Color = black; zones[i] = Zone.Black; }
+            else if (zones[i] == Zone.Body && skin && at.X < 0 && at.Y > 52 && at.Z > -38 + 0.52 * (85 - at.Y)) empty[i] = true; // over the hair
+            else if (zones[i] == Zone.Black && !empty[i] && (!IsRed(c) || Math.Abs(at.X) < 70 || at.Y > 40)) empty[i] = true; // skin and hair that ran over
+            else if (zones[i] == Zone.Red && !empty[i]) { if (IsRed(c) || c.Y > 0.4) Tris[i].Color = red; else empty[i] = true; }
+            else if (zones[i] == Zone.Body && !empty[i] && (IsRed(c) || (c.Y < 0.25 && c.Y < c.X && Points[Tris[i].A].Y < -0.038))) empty[i] = true; // hair on the clothes
+        }
+        for (int round = 0; round < 60; ++round) {
+            var found = new Dictionary<int, V3>();
+            for (int i = 0; i < empty.Length; ++i) {
+                if (!empty[i] || round >= (zones[i] == Zone.Body ? 60 : zones[i] == Zone.Eyes ? 4 : zones[i] == Zone.Red ? 3 : 1)) continue;
+                V3[] near = new[] { Tris[i].A, Tris[i].B, Tris[i].C }.SelectMany(k => around[k])
+                    .Where(j => !empty[j] && (zones[j] == zones[i] || (zones[i] != Zone.Black && zones[i] != Zone.Red && zones[j] != Zone.Black && zones[j] != Zone.Red))).Select(j => Tris[j].Color).ToArray();
+                if (near.Length > (zones[i] == Zone.Black ? 1 : 0)) found[i] = near.OrderBy(c => near.Sum(o => (o - c).Length)).First(); // one of them, not a mix
+            }
+            if (found.Count == 0) break;
+            foreach (var f in found) { Tris[f.Key].Color = f.Value; empty[f.Key] = false; }
+        }
+        for (int i = 0; i < empty.Length; ++i) if (empty[i]) Tris[i].Color = black;
+        for (int round = 0; round < 3; ++round) { // spots
+            var colors = new V3[Tris.Count];
+            Parallel.For(0, Tris.Count, i => {
+                colors[i] = Tris[i].Color;
+                if (zones[i] == Zone.Eyes) return;
+                V3[] near = new[] { Tris[i].A, Tris[i].B, Tris[i].C }.SelectMany(k => around[k]).Distinct().Where(j => zones[j] == zones[i]).Select(j => Tris[j].Color).ToArray();
+                if (near.Length > 4) colors[i] = near.OrderBy(c => near.Sum(o => (o - c).Length)).First();
+            });
+            for (int i = 0; i < colors.Length; ++i) Tris[i].Color = colors[i];
         }
     }
 
@@ -245,6 +312,37 @@ public class ModelImporter {
         Func<V3, V3> place = p => { p = p - centre; return new V3((p.X * c + p.Z * s) * scale, p.Y * scale, (p.Z * c - p.X * s) * scale); };
         for (int i = 0; i < Points.Count; ++i) Points[i] = place(Points[i]);
         for (int i = 0; i < PropCentres.Count; ++i) PropCentres[i] = place(PropCentres[i]);
+    }
+
+    // For scans, far too dense for Simplify(): the points of each cube of that size become one
+    public void Gather(double size) {
+        var cells = new Dictionary<string, int>();
+        var map = new int[Points.Count];
+        var sums = new List<V3>();
+        var counts = new List<int>();
+        for (int i = 0; i < map.Length; ++i) {
+            V3 p = Points[i];
+            string key = Math.Floor(p.X / size) + "," + Math.Floor(p.Y / size) + "," + Math.Floor(p.Z / size);
+            if (!cells.TryGetValue(key, out map[i])) { cells[key] = map[i] = sums.Count; sums.Add(new V3()); counts.Add(0); }
+            sums[map[i]] += p;
+            ++counts[map[i]];
+        }
+        var colors = new V3[sums.Count];
+        var weights = new double[sums.Count];
+        foreach (Tri t in Tris) {
+            double area = Normal(t).Length + 1e-12;
+            foreach (int k in new[] { map[t.A], map[t.B], map[t.C] }) { colors[k] += t.Color * area; weights[k] += area; }
+        }
+        Points = sums.Select((s, i) => s * (1.0 / counts[i])).ToList();
+        var known = new HashSet<string>();
+        var kept = new List<Tri>();
+        foreach (Tri t in Tris) {
+            t.A = map[t.A]; t.B = map[t.B]; t.C = map[t.C];
+            if (t.A == t.B || t.B == t.C || t.A == t.C || !known.Add(string.Join(",", new[] { t.A, t.B, t.C }.OrderBy(k => k)))) continue;
+            t.Color = (colors[t.A] * (1 / weights[t.A]) + colors[t.B] * (1 / weights[t.B]) + colors[t.C] * (1 / weights[t.C])) * (1 / 3.0);
+            kept.Add(t);
+        }
+        Tris = kept;
     }
 
     // What an orthographic camera sees: the triangle at each pixel. Blades hide nothing.
@@ -508,10 +606,12 @@ public class ModelImporter {
 
     // To look at a file: from above, from the front (from +Z) and from the side. `color` picks each triangle's own colour or one per island.
     public Bitmap Sheet(int size, bool byIsland) {
-        double reach = Reach();
-        var sheet = new Bitmap(size * 3, size);
-        V3[] ways = { new V3(0, -1, 0), new V3(0, -0.35, -1).Unit, new V3(-1, 0, 0) };
-        for (int k = 0; k < 3; ++k) {
+        return Sheet(size, byIsland, Reach(), new V3(0, -1, 0), new V3(0, -0.35, -1).Unit, new V3(-1, 0, 0));
+    }
+    // `reach`: metres from the middle of each picture to its sides
+    public Bitmap Sheet(int size, bool byIsland, double reach, params V3[] ways) {
+        var sheet = new Bitmap(size * ways.Length, size);
+        for (int k = 0; k < ways.Length; ++k) {
             int[] ids = Look(ways[k], size, reach, true);
             for (int i = 0; i < ids.Length; ++i) {
                 Color c = Color.FromArgb(150, 170, 190);

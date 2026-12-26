@@ -122,6 +122,23 @@ float SoundMixer::voice(const Voice& v, bool& over) {
             length = 0.09f;
             out = 0.13f * note(t, 0, 0.07f, 1174.7f);
             break;
+        case Cue::LockOn:
+            length = 0.14f;
+            out = 0.14f * (note(t, 0, 0.04f, 1568) + note(t, 0.05f, 0.08f, 2093));
+            break;
+        case Cue::MagnetOn: // a coil that charges
+        case Cue::MagnetOff: {
+            length = 0.5f;
+            const float share = t / length, up = v.cue == Cue::MagnetOn ? share : 1 - share;
+            const float phase = kTurn * (v.cue == Cue::MagnetOn ? 90 * t + 260 * t * t : 350 * t - 260 * t * t);
+            const float edge = std::min(1.0f, std::min(t / 0.03f, std::max(0.0f, length - t) / 0.12f));
+            out = 0.2f * edge * (0.4f + 0.6f * up) * (std::sin(phase) + 0.5f * std::sin(2.01f * phase) + 0.25f * std::sin(5.03f * phase)) * (0.7f + 0.3f * std::sin(kTurn * 23 * t));
+            break;
+        }
+        case Cue::MagnetCatch: // it grips
+            length = 0.55f;
+            out = 0.5f * tone(t, 82) * decay(t, 0.12f) + 0.12f * (tone(t, 622) + 0.7f * tone(t, 933)) * std::min(1.0f, t / 0.01f) * decay(t, 0.14f);
+            break;
         case Cue::RecordStart:
             length = 0.24f;
             out = 0.16f * (note(t, 0, 0.07f, 880) + note(t, 0.1f, 0.12f, 1760));
@@ -130,6 +147,13 @@ float SoundMixer::voice(const Voice& v, bool& over) {
             length = 0.24f;
             out = 0.16f * (note(t, 0, 0.07f, 1760) + note(t, 0.1f, 0.12f, 880));
             break;
+        case Cue::Secret: { // runs up, then rings
+            length = 0.68f;
+            constexpr float kRun[] = { 523.3f, 659.3f, 784, 1046.5f, 1318.5f, 1568, 2093 };
+            for (int i = 0; i < 7; ++i) out += 0.12f * note(t, 0.045f * i, 0.05f, kRun[i]);
+            if (t > 0.32f) out += 0.09f * (tone(t, 1046.5f) + tone(t, 1318.5f) + tone(t, 1568)) * std::min(1.0f, (t - 0.32f) / 0.01f) * decay(t - 0.32f, 0.075f);
+            break;
+        }
         case Cue::Warning:
             length = 0.3f;
             out = 0.13f * (note(t, 0, 0.08f, 2093) + note(t, 0.14f, 0.08f, 2093));
@@ -184,13 +208,13 @@ void SoundMixer::render(float* out, int frames) {
             left += strength * (0.05f * motors + 0.012f * stereo + 0.3f * air);
             right += strength * (0.05f * motors - 0.012f * stereo + 0.3f * air);
         }
-        if (m_speed > 1) { // the wind, on board it covers nearly everything at full speed
+        if (m_speed > 1) { // the wind, that never covers the motors: it hardly gets louder above 100 km/h
             const float fast = std::min(1.5f, m_speed / 35);
             const float open = std::clamp((250 + 1500 * fast) * kTurn * kStep, 0.0f, 0.6f);
             m_wind += (white - m_wind) * open;
             m_wind2 += (m_wind - m_wind2) * open;
             m_gust += (noise() - m_gust) * 0.0002f;
-            const float wind = m_wind2 * fast * fast * std::max(0.3f, 0.9f + 12 * m_gust) * (s.distance > 0 ? 0.35f : 1.0f);
+            const float wind = m_wind2 * fast * fast / (1 + 4 * fast * fast) * std::max(0.3f, 0.9f + 12 * m_gust) * (s.distance > 0 ? 0.35f : 1.0f);
             left += wind;
             right += wind;
         }

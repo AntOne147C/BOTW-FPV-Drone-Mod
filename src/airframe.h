@@ -21,7 +21,7 @@ struct Airframe {
     float gusts;          // how much turbulence turns it
     bool assisted;        // holds its place by itself, can't flip
     float climb, descent; // m/s, assisted ones only
-    bool laser = false;   // shoots like a Guardian
+    bool armed = false;   // comes with the bombs and the laser. The others can have them too, see Settings
 };
 
 inline constexpr Airframe kAirframes[] = {
@@ -37,7 +37,7 @@ inline constexpr Airframe kAirframes[] = {
         0.95f, 6, 36, 0.32f, 0.27f, 58, 0.06f, 0.0115f, 0.017f, 0.44f, 0.6f, 0.7f, false, 0, 0 },
     { L"Camera drone", L"Flies itself: let go of the sticks and it stops. The easiest, no flips.",
         0.9f, 3, 21, 0.38f, 0.22f, 45, 0.06f, 0.008f, 0.02f, 0.10f, 0.8f, 0.6f, true, 8, 6 },
-    { L"Sheikah Guardian", L"As fast as the racer, steady in the wind. ZR or Space: Guardian laser.",
+    { L"Sheikah Guardian", L"As fast as the racer, steady in the wind. Armed with bombs and a Guardian laser.",
         0.6f, 12, 55, 0.24f, 0.20f, 94, 0.03f, 0.0085f, 0.016f, 0.58f, 1.1f, 0.4f, false, 0, 0, true },
 };
 static_assert(std::size(kAirframes) == static_cast<size_t>(Model::Count));

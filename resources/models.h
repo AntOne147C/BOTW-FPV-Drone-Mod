@@ -4,3 +4,4 @@
 #define MESH_RACER 103
 #define MESH_LONG_RANGE 104
 #define MESH_CAMERA_DRONE 105
+#define MESH_MADA 106

@@ -9,7 +9,7 @@ moduleMatches = 0x6267BFD0
 ; Set to 1 by the DLL. While it is 0 (Cemu started without the mod) the camera stays untouched.
 fpvActive:
 .int 0
-; Set to 1 while Link follows the drone. Must stay right after fpvActive.
+; Set to 1 while Link follows the drone, 2 when only his life is kept. Must stay right after fpvActive.
 fpvProtectLink:
 .int 0
 ; Set to 1 during a flight. Must stay right after fpvProtectLink.
@@ -35,6 +35,16 @@ fpvMapPoint:
 .float 0,0,0
 fpvMapAhead:
 .float 0,0,0
+; 1 = the drone does what Link would: the game offers its actions, plays its scenes and saves. Must stay right after.
+fpvInteract:
+.int 0
+; The chest or the terminal the drone may use from where it is, else 0. Must stay right after.
+fpvInReach:
+.int 0
+; The boomerangs around the drone, 0 = no more: nobody can take them. Must stay right after.
+fpvCircling:
+.int 0,0,0,0
+.int 0,0,0,0
 
 
 ; ==================================================================================
@@ -43,6 +53,7 @@ fpvMapAhead:
 
 FPV_CAST_RAY = 0x4650
 FPV_MOVE_LINK = 0x4651
+FPV_PUSH = 0x4652
 
 FpvScratch = 0x20
 FpvRayFrom = FpvScratch + 0x00
@@ -51,6 +62,9 @@ FpvRayHit = FpvScratch + 0x18
 FpvRayGroundHit = FpvScratch + 0x24
 FpvRayExtraLayers = FpvScratch + 0x28
 FpvRayLayers = FpvScratch + 0x30
+FpvOrder = FpvScratch + 0x60
+FpvMover = FpvScratch + 0x5C    ; character controller of who is moved, and for the DLL, who it is
+FpvMoved = FpvScratch + 0x64
 FpvQuery = 0x88
 
 fpvPhysicsStep:
@@ -69,6 +83,8 @@ bla import.coreinit.hook_FpvTick
 fpvPhysicsStep_Loop:
 lwz r31, 0x18(r1)
 cmpwi r3, FPV_MOVE_LINK
+beq fpvPhysicsStep_MoveLink
+cmpwi r3, FPV_PUSH
 beq fpvPhysicsStep_MoveLink
 cmpwi r3, FPV_CAST_RAY
 bne fpvPhysicsStep_Done
@@ -115,8 +131,10 @@ mr r4, r30
 bla import.coreinit.hook_FpvRayResult
 b fpvPhysicsStep_Loop
 
-; put Link somewhere else, the way BetterVR does it
+; put this character somewhere else, the way BetterVR does it, or give it a speed
 fpvPhysicsStep_MoveLink:
+stw r3, FpvOrder(r1)
+lwz r31, FpvMover(r1)
 lwz r11, 0xE8(r31)
 extrwi. r0, r11, 1, 15
 li r30, 0
@@ -127,6 +145,17 @@ cmpwi r30, 0
 bne fpvPhysicsStep_HaveBody
 lwz r30, 0x4(r31)
 fpvPhysicsStep_HaveBody:
+lwz r0, FpvOrder(r1)
+cmpwi r0, FPV_PUSH
+bne fpvPhysicsStep_Move
+mr r3, r30
+addi r4, r1, FpvScratch
+lis r12, RigidBody_setLinearVelocity@ha
+addi r12, r12, RigidBody_setLinearVelocity@l
+mtctr r12
+bctrl
+b fpvPhysicsStep_Done
+fpvPhysicsStep_Move:
 mr r3, r30
 addi r4, r1, FpvScratch
 bl RigidBody_getTransform
@@ -418,6 +447,10 @@ lis r12, fpvBlockEvents@ha
 lwz r12, fpvBlockEvents@l(r12)
 cmpwi r12, 1
 bne fpvSaveRefused_Original
+lis r12, fpvInteract@ha
+lwz r12, fpvInteract@l(r12)
+cmpwi r12, 1
+beq fpvSaveRefused_Original
 li r3, 1
 blr
 fpvSaveRefused_Original:
@@ -429,6 +462,49 @@ bctr
 
 0x02E3BF20 = ba fpvSaveRefused
 0x02E3BF24 = SaveMgr_isRefused_Continue:
+
+
+; The System page of the menu gets its buttons ready. In flight, "Save" is greyed out by the game itself, as in the
+; trials where it can't be used: land first. r3 = the page
+fpvSystemPage:
+mflr r0
+stwu r1, -0x18(r1)
+stw r0, 0x1C(r1)
+stw r30, 0x10(r1)
+mr r30, r3
+li r4, 0 ; the page remembers it from the last time. The game locks it again when it wants to
+bl fpvSystemPage_LockSave
+mr r3, r30
+bl fpvSystemPage_Original
+lis r12, fpvBlockEvents@ha
+lwz r12, fpvBlockEvents@l(r12)
+cmpwi r12, 1
+bne fpvSystemPage_Done
+li r4, 1
+bl fpvSystemPage_LockSave
+fpvSystemPage_Done:
+lwz r30, 0x10(r1)
+lwz r0, 0x1C(r1)
+mtlr r0
+addi r1, r1, 0x18
+blr
+fpvSystemPage_LockSave: ; r4 = 1 to lock, 0 to unlock
+lwz r3, 0xA4(r30) ; its Save button
+cmpwi r3, 0
+beqlr
+lwz r12, 0x10(r3)
+lwz r12, 0x12C(r12)
+mtctr r12
+bctr
+fpvSystemPage_Original:
+mflr r0 ; replaced instruction
+lis r12, SystemPage_prepare_Continue@ha
+addi r12, r12, SystemPage_prepare_Continue@l
+mtctr r12
+bctr
+
+0x02F16FB8 = ba fpvSystemPage
+0x02F16FBC = SystemPage_prepare_Continue:
 
 
 ; ==================================================================================
@@ -485,7 +561,34 @@ stw r0, 0x5C(r1)
 stw r3, 0x54(r1)
 
 bl import.coreinit.hook_FpvGameplayCamera
+cmpwi r3, 1
+bne fpvGameplayCamera_Done
 
+; Link does nothing in this scene: what the DLL wants made or removed is done from here.
+stwu r1, -0x40(r1)
+stw r4, 0x10(r1)
+stw r5, 0x14(r1)
+stw r6, 0x18(r1)
+stw r7, 0x1C(r1)
+stw r8, 0x20(r1)
+stw r9, 0x24(r1)
+stw r10, 0x28(r1)
+stw r11, 0x2C(r1)
+stw r12, 0x30(r1)
+li r3, 0
+bl fpvBombs
+lwz r4, 0x10(r1)
+lwz r5, 0x14(r1)
+lwz r6, 0x18(r1)
+lwz r7, 0x1C(r1)
+lwz r8, 0x20(r1)
+lwz r9, 0x24(r1)
+lwz r10, 0x28(r1)
+lwz r11, 0x2C(r1)
+lwz r12, 0x30(r1)
+addi r1, r1, 0x40
+
+fpvGameplayCamera_Done:
 lwz r3, 0x54(r1)
 lwz r0, 0x5C(r1)
 mtlr r0
@@ -581,8 +684,12 @@ blr
 fpvStoreLife:
 lis r12, fpvProtectLink@ha
 lwz r12, fpvProtectLink@l(r12)
-cmpwi r12, 1
-beqlr
+cmpwi r12, 0
+beq fpvStoreLife_Store
+lwz r12, 0(r28)
+cmpw r31, r12 ; he can still be healed
+bltlr
+fpvStoreLife_Store:
 stw r31, 0(r28) ; replaced instruction
 blr
 
@@ -620,6 +727,99 @@ stb r0, 0x436(r3)
 blr
 
 0x037B13AC = ba fpvSetOpacity
+
+; Fire and lightning leave Link and what he carries alone. r3 = something that can burn, or attract lightning.
+; Answer: cr0 "equal" = to be left alone. r3 to r7 are kept.
+fpvShelter:
+lis r12, fpvProtectLink@ha
+lwz r12, fpvProtectLink@l(r12)
+cmpwi r12, 1
+bnelr
+stwu r1, -0x40(r1)
+mflr r0
+stw r0, 0x44(r1)
+stw r3, 0x10(r1)
+stw r4, 0x14(r1)
+stw r5, 0x18(r1)
+stw r6, 0x1C(r1)
+stw r7, 0x20(r1)
+bla import.coreinit.hook_FpvShelter
+cmpwi r3, 1
+lwz r3, 0x10(r1)
+lwz r4, 0x14(r1)
+lwz r5, 0x18(r1)
+lwz r6, 0x1C(r1)
+lwz r7, 0x20(r1)
+lwz r0, 0x44(r1)
+mtlr r0
+addi r1, r1, 0x40
+blr
+
+; "How hot is the air?" From 1 on, wood catches fire, like on Death Mountain.
+fpvHotAir:
+stwu r1, -0x20(r1)
+mflr r0
+stw r0, 0x24(r1)
+bl fpvShelter
+lwz r0, 0x24(r1)
+mtlr r0
+addi r1, r1, 0x20
+bne fpvHotAir_Original
+li r3, 0
+blr
+fpvHotAir_Original:
+mflr r0 ; replaced instruction
+lis r12, Chemical_hotAir_Continue@ha
+addi r12, r12, Chemical_hotAir_Continue@l
+mtctr r12
+bctr
+
+0x0319893C = ba fpvHotAir
+0x03198940 = Chemical_hotAir_Continue:
+
+; A flame, or the hot air, heats something. r3 = the thing
+fpvHeat:
+stwu r1, -0x20(r1)
+mflr r0
+stw r0, 0x24(r1)
+bl fpvShelter
+lwz r0, 0x24(r1)
+mtlr r0
+addi r1, r1, 0x20
+beqlr
+stwu r1, -0xB0(r1) ; replaced instruction
+lis r12, Chemical_heat_Continue@ha
+addi r12, r12, Chemical_heat_Continue@l
+mtctr r12
+bctr
+
+0x03199E28 = ba fpvHeat
+0x03199E2C = Chemical_heat_Continue:
+
+; "Can lightning strike this?" r4 = the thing
+fpvLightning:
+stwu r1, -0x20(r1)
+mflr r0
+stw r0, 0x24(r1)
+stw r3, 0x10(r1)
+mr r3, r4
+bl fpvShelter
+lwz r3, 0x10(r1)
+lwz r0, 0x24(r1)
+mtlr r0
+addi r1, r1, 0x20
+bne fpvLightning_Original
+li r3, 0
+blr
+fpvLightning_Original:
+mflr r0 ; replaced instruction
+lis r12, Lightning_canStrike_Continue@ha
+addi r12, r12, Lightning_canStrike_Continue@l
+mtctr r12
+bctr
+
+0x031A53C0 = ba fpvLightning
+0x031A53C4 = Lightning_canStrike_Continue:
 
 
 ; ==================================================================================
@@ -732,6 +932,36 @@ bctr
 0x02D20844 = VoidMessage_Continue:
 0x02D2087C = VoidMessage_Done:
 
+; Short of memory, the game turns the moon red at any hour: its scene hides that everything is loaded again. Neither the
+; moon nor the loading: the game goes on, and only forgets the files it doesn't use any more (see fpvBombs_Free). The blood
+; moons of midnight are played from elsewhere, and stay.
+; r3 = sky manager, r26, r27 and r31 = what is short
+fpvPanic:
+lis r12, fpvActive@ha
+lwz r12, fpvActive@l(r12)
+cmpwi r12, 1
+bne fpvPanic_Original
+stwu r1, -0x20(r1)
+mflr r0
+stw r0, 0x24(r1)
+mr r3, r26
+mr r4, r27
+mr r5, r31
+bla import.coreinit.hook_FpvPanic
+lwz r0, 0x24(r1)
+mtlr r0
+addi r1, r1, 0x20
+blr
+fpvPanic_Original:
+lis r12, Sky_startPanic@ha ; replaced call
+addi r12, r12, Sky_startPanic@l
+mtctr r12
+bctr
+
+0x02C2C7AC = bla fpvPanic
+0x0364C2D0 = Sky_startPanic:
+0x037FBC2C = Resources_forgetUnused:
+
 ; ==================================================================================
 ; What the screen shows during a flight.
 
@@ -742,8 +972,20 @@ lis r12, fpvBlockEvents@ha
 lwz r12, fpvBlockEvents@l(r12)
 cmpwi r12, 1
 bne fpvPrompt_Original
+lis r12, fpvInteract@ha
+lwz r12, fpvInteract@l(r12)
+cmpwi r12, 1
+beq fpvPrompt_Offered
 li r3, 0
 blr
+fpvPrompt_Offered:
+mflr r0
+stwu r1, -0x20(r1)
+stw r0, 0x24(r1)
+bla import.coreinit.hook_FpvPrompt
+lwz r0, 0x24(r1)
+mtlr r0
+addi r1, r1, 0x20
 fpvPrompt_Original:
 mflr r0 ; replaced instruction
 lis r12, Prompt_ask_Continue@ha
@@ -753,6 +995,48 @@ bctr
 
 0x02F93A0C = ba fpvPrompt
 0x02F93A10 = Prompt_ask_Continue:
+
+; Whether an actor offers an action to Link: a list of conditions, on his distance, his side, what is on the screen...
+; Returns the first that isn't met, or -1. The drone reaches further than his arms, and checked the rest itself.
+; r3 = the offer, r4 = whose
+fpvOffer:
+lis r12, fpvCircling@ha
+addi r12, r12, fpvCircling@l
+li r0, 8
+fpvOffer_Circling:
+lwz r11, 0(r12)
+cmpwi r11, 0
+beq fpvOffer_Free
+cmplw r11, r4
+beq fpvOffer_Never
+addi r12, r12, 4
+addic r0, r0, -1
+cmpwi r0, 0
+bne fpvOffer_Circling
+b fpvOffer_Free
+fpvOffer_Never:
+li r3, 0 ; its first condition isn't met
+blr
+fpvOffer_Free:
+lis r12, fpvInReach@ha
+lwz r12, fpvInReach@l(r12)
+cmplw r12, r4
+bne fpvOffer_Original
+lis r12, fpvInteract@ha
+lwz r12, fpvInteract@l(r12)
+cmpwi r12, 1
+bne fpvOffer_Original
+li r3, -1
+blr
+fpvOffer_Original:
+stwu r1, -0x38(r1) ; replaced instruction
+lis r12, Offer_check_Continue@ha
+addi r12, r12, Offer_check_Continue@l
+mtctr r12
+bctr
+
+0x035DFDA8 = ba fpvOffer
+0x035DFDAC = Offer_check_Continue:
 
 ; The maps read where Link is, and which way he looks, from the same object (+0x58 and +0x64): give them another
 ; one, made so that the drone is there. r11, r3 and the numbers must be kept.
@@ -775,13 +1059,29 @@ blr
 
 ; ==================================================================================
 ; Sheikah bombs dropped from the drone, and the beam of the Guardians it shoots. Runs where Link's own handling of the bombs does, then goes on with it.
-; The DLL says what to do, one thing at a time, until it answers 0. r3 = Link
+; The DLL says what to do, one thing at a time, until it answers 0. r3 = Link, 0 = in a scene where he does nothing
 
 FPV_BOMB_DROP = 1
 FPV_BOMB_DETONATE = 2
 FPV_BOMB_THROW = 3
 FPV_BOMB_BEAM = 4
+FPV_BOMB_ARROW = 6
 FPV_BOMB_READ = 5              ; a file of the game, for the sounds of the laser
+FPV_BOMB_REMOVE = 7            ; the object thrown before
+FPV_BOMB_SIGN = 8              ; sparks where lightning is about to strike, the same as on Link's metal
+FPV_BOMB_SIGN_MOVE = 9
+FPV_BOMB_SIGN_STOP = 10
+FPV_BOMB_SPARKS = 12           ; the picture of FPV_BOMB_SIGN once more, it doesn't last
+FPV_BOMB_PLAY = 13             ; an animation of an actor, by its name in fpvShotName
+FPV_BOMB_PUSH = 15             ; a blow, the first numbers of FpvBombSpeed, at the point in FpvBombMtx
+FPV_BOMB_LOOSEN = 16           ; what was held by the ground can move, like when Link pulls it out
+FPV_BOMB_SIGNAL = 17           ; an actor tells the ones it is linked to on the map that it was used
+FPV_BOMB_OUT = 18              ; a body leaves the world for a moment
+FPV_BOMB_BACK = 19             ; and comes back: the game looks again at what it touches
+FPV_BOMB_PLACE = 20            ; a body is put somewhere, and gets a speed
+FPV_BOMB_FREE = 21             ; the game forgets the files it doesn't use
+FPV_BOMB_STASIS = 14           ; an actor stops in time, or moves again: the message is the first number of FpvBombSpeed
+FPV_BOMB_LIGHTNING = 11        ; at the first three numbers of FpvBombSpeed
 
 ; Room to read it, far behind the code of the graphic packs. The DLL has the same numbers.
 FPV_FILE = 0x01BF0000
@@ -808,9 +1108,39 @@ FpvBeamInfo = 0x80             ; what the game wants to know to make an actor
 FpvBeamKey = 0x150
 FpvBeamAccess = 0x15C          ; the game's way to hold on to it
 
-fpvBeamName:
-.string "GuardianBeam"
-.align 4
+; Name of what is shot, how it flies if it is an arrow, else its speed if it has to be thrown. Written by the DLL, which has the same sizes.
+fpvShotName:
+.int 0,0,0,0
+.int 0,0,0,0
+.int 0,0,0,0
+fpvArrowInfo:
+.int 0,0,0,0
+.int 0,0,0,0
+.int 0,0,0,0
+.int 0,0,0,0
+.int 0,0,0,0
+.int 0,0,0,0
+.int 0,0,0,0
+fpvShotSpeed:
+.int 0,0,0
+fpvShotThrown: ; 1 = a projectile of the game, 2 = an ordinary object
+.int 0
+fpvShotPower:
+.int 0
+fpvShotGrowth:
+.int 0
+fpvShotRange:
+.int 0
+fpvIsArrow:
+.int 0
+fpvSign: ; the game's hold on the effect, then on its sound
+.int 0,0,0,0
+fpvMinusOne:
+.float -1
+fpvSignName:
+.int 0x4368656D,0x6963616C,0x5F4C6967,0x68746E69,0x6E675369,0x676E0000 ; Chemical_LightningSign, the sound
+fpvSparksName:
+.int 0x4368656D,0x6963616C,0x5F4C6967,0x68746E69,0x6E675369,0x676E5F4F,0x54000000 ; Chemical_LightningSign_OT
 
 fpvBombs:
 stwu r1, -0x170(r1)
@@ -821,8 +1151,8 @@ stw r31, 0x14(r1)
 li r0, 0
 stw r0, FpvBombActor(r1)
 stw r0, FpvBeamActor(r1)
-lis r12, fpvBlockEvents@ha
-lwz r12, fpvBlockEvents@l(r12)
+lis r12, fpvActive@ha
+lwz r12, fpvActive@l(r12)
 cmpwi r12, 1
 bne fpvBombs_Done
 
@@ -849,7 +1179,14 @@ bl Bomb_isRecharging
 stw r3, FpvBombWait + 4(r1)
 
 addi r3, r1, FpvBomb
+lis r4, fpvShotName@ha
+addi r4, r4, fpvShotName@l
 bla import.coreinit.hook_FpvBombs
+subfic r0, r3, FPV_BOMB_ARROW ; 0 = an arrow
+lis r12, fpvIsArrow@ha
+stw r0, fpvIsArrow@l(r12)
+cmpwi r3, FPV_BOMB_ARROW
+beq fpvBombs_Beam
 cmpwi r3, FPV_BOMB_DROP
 beq fpvBombs_Drop
 cmpwi r3, FPV_BOMB_DETONATE
@@ -858,12 +1195,201 @@ cmpwi r3, FPV_BOMB_BEAM
 beq fpvBombs_Beam
 cmpwi r3, FPV_BOMB_READ
 beq fpvBombs_Read
+cmpwi r3, FPV_BOMB_REMOVE
+beq fpvBombs_Remove
+cmpwi r3, FPV_BOMB_SIGN
+beq fpvBombs_Sign
+cmpwi r3, FPV_BOMB_SIGN_MOVE
+beq fpvBombs_SignMove
+cmpwi r3, FPV_BOMB_SIGN_STOP
+beq fpvBombs_SignStop
+cmpwi r3, FPV_BOMB_LIGHTNING
+beq fpvBombs_Lightning
+cmpwi r3, FPV_BOMB_SPARKS
+beq fpvBombs_Sparks
+cmpwi r3, FPV_BOMB_PLAY
+beq fpvBombs_Play
+cmpwi r3, FPV_BOMB_STASIS
+beq fpvBombs_Stasis
+cmpwi r3, FPV_BOMB_PUSH
+beq fpvBombs_Push
+cmpwi r3, FPV_BOMB_LOOSEN
+beq fpvBombs_Loosen
+cmpwi r3, FPV_BOMB_SIGNAL
+beq fpvBombs_Signal
+cmpwi r3, FPV_BOMB_OUT
+beq fpvBombs_Out
+cmpwi r3, FPV_BOMB_BACK
+beq fpvBombs_Back
+cmpwi r3, FPV_BOMB_PLACE
+beq fpvBombs_Place
+cmpwi r3, FPV_BOMB_FREE
+beq fpvBombs_Free
 cmpwi r3, FPV_BOMB_THROW
 bne fpvBombs_Done
 
 lwz r3, FpvBombBody(r1)
 addi r4, r1, FpvBombSpeed
 bl RigidBody_setLinearVelocity
+b fpvBombs_Loop
+
+fpvBombs_Loosen:
+lwz r3, FpvBombBody(r1)
+li r4, 0 ; it moves by itself, 1 = never
+bl RigidBody_changeMotionType
+b fpvBombs_Loop
+
+fpvBombs_Out:
+lwz r3, FpvBombBody(r1)
+bl RigidBody_removeFromWorld
+b fpvBombs_Loop
+
+fpvBombs_Place:
+lwz r3, FpvBombBody(r1)
+addi r4, r1, FpvBombMtx
+li r5, 1
+bl RigidBody_setTransform
+lwz r3, FpvBombBody(r1)
+addi r4, r1, FpvBombSpeed
+bl RigidBody_setLinearVelocity
+b fpvBombs_Loop
+
+fpvBombs_Free:
+bl Resources_forgetUnused
+b fpvBombs_Loop
+
+fpvBombs_Back:
+lwz r3, FpvBombBody(r1)
+bl RigidBody_addToWorld
+b fpvBombs_Loop
+
+fpvBombs_Signal:
+lwz r3, FpvBombBody(r1)
+bl Actor_signal
+b fpvBombs_Loop
+
+fpvBombs_Push:
+lwz r3, FpvBombBody(r1)
+addi r4, r1, FpvBombSpeed
+addi r5, r1, FpvBombMtx
+bl RigidBody_applyPointImpulse
+b fpvBombs_Loop
+
+fpvBombs_Remove:
+lwz r3, FpvBombBody(r1)
+li r4, 1 ; like the game's "Delete" action
+li r5, 0
+li r6, 0
+bl Actor_delete
+b fpvBombs_Loop
+
+; Like an action of an enemy does it: the actor is the first word of the action
+fpvBombs_Play:
+addi r3, r1, FpvBombBody
+lis r4, fpvShotName@ha
+addi r4, r4, fpvShotName@l
+li r5, 1 ; not again if it is already playing
+li r6, 0
+li r7, 0
+lis r12, fpvMinusOne@ha
+lfs f1, fpvMinusOne@l(r12)
+bl Action_playAnimation
+b fpvBombs_Loop
+
+; Like the "stop time" action of the game's events
+fpvBombs_Stasis:
+lis r12, sRunes@ha
+lwz r12, sRunes@l(r12)
+cmpwi r12, 0
+beq fpvBombs_Loop
+lwz r3, 0x94(r12) ; what looks after everything that is stopped
+cmpwi r3, 0
+beq fpvBombs_Loop
+lwz r12, 0(r3)
+lwz r12, 0x14(r12)
+lwz r4, FpvBombBody(r1)
+lwz r5, FpvBombSpeed(r1)
+li r6, 0
+mtctr r12
+bctrl
+b fpvBombs_Loop
+
+fpvBombs_Sign:
+lis r6, fpvSign@ha
+addi r6, r6, fpvSign@l
+li r0, 0
+stw r0, 0(r6)
+stw r0, 4(r6)
+stw r0, 8(r6)
+stw r0, 0xC(r6)
+lis r12, sEffects@ha
+lwz r12, sEffects@l(r12)
+cmpwi r12, 0
+beq fpvBombs_Loop
+lwz r3, 0x1C(r12)
+lis r4, fpvSignName@ha
+addi r4, r4, fpvSignName@l
+li r5, 1 ; the sound
+; too far away for a bl
+lis r12, Effect_start@ha
+addi r12, r12, Effect_start@l
+mtctr r12
+bctrl
+fpvBombs_Sparks:
+lis r12, sEffects@ha
+lwz r12, sEffects@l(r12)
+cmpwi r12, 0
+beq fpvBombs_Loop
+lwz r3, 0x1C(r12)
+lis r4, fpvSparksName@ha
+addi r4, r4, fpvSparksName@l
+li r5, 0 ; what is seen
+lis r6, fpvSign@ha
+addi r6, r6, fpvSign@l
+lis r12, Effect_start@ha
+addi r12, r12, Effect_start@l
+mtctr r12
+bctrl
+fpvBombs_SignMove:
+lis r3, fpvSign@ha
+addi r3, r3, fpvSign@l
+lis r12, Effect_isThere@ha
+addi r12, r12, Effect_isThere@l
+mtctr r12
+bctrl
+cmpwi r3, 0
+beq fpvBombs_Loop
+lis r3, fpvSign@ha
+addi r3, r3, fpvSign@l
+addi r4, r1, FpvBombMtx
+lis r12, Effect_place@ha
+addi r12, r12, Effect_place@l
+mtctr r12
+bctrl
+b fpvBombs_Loop
+
+fpvBombs_SignStop:
+lis r3, fpvSign@ha
+addi r3, r3, fpvSign@l
+lis r12, Effect_fade@ha
+addi r12, r12, Effect_fade@l
+mtctr r12
+bctrl
+b fpvBombs_Loop
+
+; What the game does when lightning strikes a tree: flash, shock wave and fire
+fpvBombs_Lightning:
+lis r12, sWorldMgr@ha
+lwz r12, sWorldMgr@l(r12)
+cmpwi r12, 0
+beq fpvBombs_Loop
+lwz r0, 0x45C(r12) ; how many managers it has
+cmplwi r0, 3
+ble fpvBombs_Loop
+lwz r12, 0x464(r12)
+lwz r3, 0xC(r12)
+addi r4, r1, FpvBombSpeed
+bl Lightning_strike
 b fpvBombs_Loop
 
 fpvBombs_Drop:
@@ -957,10 +1483,45 @@ addi r5, r1, FpvBeamKey
 li r6, 0x30
 li r7, 7
 bl ActorInfo_add
+lis r12, fpvShotThrown@ha
+lwz r12, fpvShotThrown@l(r12)
+cmpwi r12, 1
+bne fpvBombs_Make
+lis r12, ActorInfo_powerKey@ha
+addi r12, r12, ActorInfo_powerKey@l
+stw r12, FpvBeamKey(r1)
+addi r3, r1, FpvBeamInfo + 4
+lis r4, fpvShotPower@ha
+addi r4, r4, fpvShotPower@l
+addi r5, r1, FpvBeamKey
+li r6, 4
+li r7, 0
+bl ActorInfo_add
+lis r12, ActorInfo_growthKey@ha
+addi r12, r12, ActorInfo_growthKey@l
+stw r12, FpvBeamKey(r1)
+addi r3, r1, FpvBeamInfo + 4
+lis r4, fpvShotGrowth@ha
+addi r4, r4, fpvShotGrowth@l
+addi r5, r1, FpvBeamKey
+li r6, 4
+li r7, 2
+bl ActorInfo_add
+lis r12, ActorInfo_rangeKey@ha
+addi r12, r12, ActorInfo_rangeKey@l
+stw r12, FpvBeamKey(r1)
+addi r3, r1, FpvBeamInfo + 4
+lis r4, fpvShotRange@ha
+addi r4, r4, fpvShotRange@l
+addi r5, r1, FpvBeamKey
+li r6, 4
+li r7, 2
+bl ActorInfo_add
+fpvBombs_Make:
 lis r12, sActorMgr@ha
 lwz r3, sActorMgr@l(r12)
-lis r12, fpvBeamName@ha
-addi r4, r12, fpvBeamName@l
+lis r12, fpvShotName@ha
+addi r4, r12, fpvShotName@l
 lis r12, sActorHeaps@ha
 lwz r12, sActorHeaps@l(r12)
 lwz r5, 0x10(r12)
@@ -971,8 +1532,38 @@ bl Actor_create
 stw r3, FpvBeamActor(r1)
 cmpwi r3, 0
 beq fpvBombs_Loop
+lis r12, fpvShotThrown@ha
+lwz r12, fpvShotThrown@l(r12)
+cmpwi r12, 2
+beq fpvBombs_Wake ; not one of the game's projectiles
 lwz r4, 0x10(r1)
 bl Actor_setOwner
+lis r12, fpvShotThrown@ha
+lwz r12, fpvShotThrown@l(r12)
+cmpwi r12, 0
+beq fpvBombs_NotRod
+lwz r3, FpvBeamActor(r1)
+lhz r0, 0x90C(r3)
+ori r0, r0, 8 ; the great rods shoot three at once
+sth r0, 0x90C(r3)
+b fpvBombs_Shooter
+fpvBombs_NotRod:
+lis r12, fpvIsArrow@ha
+lwz r12, fpvIsArrow@l(r12)
+cmpwi r12, 0
+bne fpvBombs_Wake
+lwz r3, FpvBeamActor(r1)
+lis r12, fpvArrowInfo@ha
+addi r4, r12, fpvArrowInfo@l
+bl Arrow_setShot
+fpvBombs_Shooter:
+lwz r3, FpvBeamActor(r1)
+lwz r4, 0x10(r1)
+bl Arrow_setShooter
+lwz r3, FpvBeamActor(r1)
+lwz r4, 0x10(r1)
+bl Arrow_setBow
+fpvBombs_Wake:
 li r0, 0 ; made asleep: wake it up
 stb r0, FpvBeamAccess(r1)
 stw r0, FpvBeamAccess + 4(r1)
@@ -982,7 +1573,13 @@ lwz r4, FpvBeamActor(r1)
 bl ActorAccess_take
 addi r3, r1, FpvBeamAccess
 addi r4, r1, FpvBombMtx
-li r5, 0
+lis r12, fpvShotThrown@ha
+lwz r5, fpvShotThrown@l(r12)
+cmpwi r5, 0
+beq fpvBombs_NotThrown
+lis r12, fpvShotSpeed@ha
+addi r5, r12, fpvShotSpeed@l
+fpvBombs_NotThrown:
 li r6, 0
 li r7, 0
 li r8, 0
@@ -1000,6 +1597,10 @@ lwz r31, 0x14(r1)
 lwz r0, 0x174(r1)
 mtlr r0
 addi r1, r1, 0x170
+cmpwi r3, 0
+bne fpvBombs_Link
+blr
+fpvBombs_Link:
 lis r12, Player_handleBombs@ha ; replaced call
 addi r12, r12, Player_handleBombs@l
 mtctr r12
@@ -1015,18 +1616,84 @@ bctr
 0x02A2C680 = Bomb_isDetonating:
 0x02A2CB18 = Bomb_isRecharging:
 0x03489708 = RigidBody_setLinearVelocity:
+0x0348C8FC = RigidBody_applyPointImpulse:
+0x03489294 = RigidBody_changeMotionType:
+0x03485E4C = RigidBody_addToWorld:
+0x03485F68 = RigidBody_removeFromWorld:
+0x0339A080 = Actor_signal:
 0x1047C2B8 = sActorMgr:
 0x10463F6C = sActorHeaps:
 0x101AB5A4 = ActorInfo_vtable:
 0x101AB674 = ActorInfo_matrixKey:
+0x100969BC = ActorInfo_powerKey:  ; "AttackPower", a whole number
+0x100969C8 = ActorInfo_growthKey: ; "ScaleTime", s?
+0x1009699C = ActorInfo_rangeKey:  ; "Range", m
 0x10263910 = SafeString_vtable:
 0x031F9818 = ActorInfo_init:
 0x031F9870 = ActorInfo_add:
 0x037B5CB8 = Actor_create:
+0x03797A04 = Actor_delete:
+0x037946F0 = Action_playAnimation: ; r3 = action, r4 = name, r5 = ignore the same, r6 = slot, r7 = bank, f1 = blend
+0x1046CD00 = sRunes:
+0x1046DD70 = sEffects:
+0x1047BE88 = sWorldMgr:
+0x0383E968 = Effect_start:
+0x0383F634 = Effect_isThere:
+0x0383F49C = Effect_place:
+0x0383F67C = Effect_fade:
+0x0366AF7C = Lightning_strike:
 0x02002B4C = Actor_setOwner:
+0x02005154 = Arrow_setShot:
+0x02005044 = Arrow_setShooter:
+0x020050FC = Arrow_setBow:
 0x031F9DC0 = ActorAccess_take:
 0x030E0E24 = ActorAccess_wake:
 0x031F9D70 = ActorAccess_release:
+
+; Yunobo, thrown by the drone, landed: where does he jump to? r30 = him, the answer is in the caller's frame.
+fpvJumpBack:
+mr r3, r30
+addi r4, r1, 8
+stwu r1, -0x20(r1)
+mflr r0
+stw r0, 0x24(r1)
+bla import.coreinit.hook_FpvJumpBack
+lwz r0, 0x24(r1)
+mtlr r0
+addi r1, r1, 0x20
+lfs f11, 0x204(r30) ; replaced instruction
+blr
+
+0x0214E50C = bla fpvJumpBack
+
+; Yunobo tells the maps where he is, and they would keep his face once he is gone. Not the one the drone threw.
+; r3 = what does it, it begins with the actor
+fpvYunoboIcon:
+lis r12, fpvActive@ha
+lwz r12, fpvActive@l(r12)
+cmpwi r12, 1
+bne fpvYunoboIcon_Original
+stwu r1, -0x20(r1)
+mflr r0
+stw r0, 0x24(r1)
+stw r3, 0x10(r1)
+lwz r3, 0(r3)
+bla import.coreinit.hook_FpvIsThrown
+cmpwi r3, 1
+lwz r3, 0x10(r1)
+lwz r0, 0x24(r1)
+mtlr r0
+addi r1, r1, 0x20
+beqlr
+fpvYunoboIcon_Original:
+mflr r0 ; replaced instruction
+lis r12, YunoboIcon_Continue@ha
+addi r12, r12, YunoboIcon_Continue@l
+mtctr r12
+bctr
+
+0x029E5130 = ba fpvYunoboIcon
+0x029E5134 = YunoboIcon_Continue:
 
 ; A bomb too far from Link vanishes. "How far is it?": right next to him, during a flight.
 fpvBombDistance:
@@ -1082,3 +1749,115 @@ blr
 
 0x02AEE7BC = bla fpvRam
 0x02AED8BC = Damage_checkFall:
+
+; ==================================================================================
+; Enemies hurt by an attack: the DLL makes the bombs and the laser of the drone stronger, or weaker.
+; The game has two checks for it. r3 = damage manager, r4 = where the damage is written; answer 0 = not hurt.
+
+fpvDamageHit:
+stwu r1, -0x20(r1)
+mflr r0
+stw r0, 0x24(r1)
+stw r3, 0x10(r1)
+stw r4, 0x14(r1)
+bl Damage_checkHit
+b fpvDamage_Checked
+
+fpvDamageOther:
+stwu r1, -0x20(r1)
+mflr r0
+stw r0, 0x24(r1)
+stw r3, 0x10(r1)
+stw r4, 0x14(r1)
+bl Damage_checkOther
+
+fpvDamage_Checked:
+stw r3, 0x18(r1)
+cmpwi r3, 0
+beq fpvDamage_Done
+lis r12, fpvActive@ha
+lwz r12, fpvActive@l(r12)
+cmpwi r12, 1
+bne fpvDamage_Done
+lwz r3, 0x10(r1)
+lwz r4, 0x50(r3) ; which attack
+cmpwi r4, 0
+li r0, 0
+blt fpvDamage_Tell
+lwz r3, 0x8(r3)
+bl Damage_getAttack
+mr r0, r3
+fpvDamage_Tell:
+mr r3, r0
+lwz r4, 0x14(r1)
+lwz r5, 0x10(r1)
+bla import.coreinit.hook_FpvDamage
+cmpwi r3, 1
+bne fpvDamage_Done
+li r0, 0 ; Link, hidden near the drone, doesn't feel what it shoots
+stw r0, 0x18(r1)
+fpvDamage_Done:
+lwz r3, 0x18(r1)
+lwz r0, 0x24(r1)
+mtlr r0
+addi r1, r1, 0x20
+blr
+
+0x02AEE1D0 = bla fpvDamageHit
+0x02AEE514 = bla fpvDamageOther
+0x02AEB1E4 = Damage_checkHit:
+0x02AECEA4 = Damage_checkOther:
+0x02C1974C = Damage_getAttack:
+
+; ==================================================================================
+; Air rises above a fire: the DLL learns where, each time the game updates it. r30 = this rising air
+
+fpvUpdraft:
+lbz r10, 0x41(r30) ; replaced instruction
+lis r12, fpvActive@ha
+lwz r12, fpvActive@l(r12)
+cmpwi r12, 1
+bnelr
+mr r3, r30
+lis r12, import.coreinit.hook_FpvUpdraft@ha
+addi r12, r12, import.coreinit.hook_FpvUpdraft@l
+mtctr r12
+bctr
+
+0x0362C8E4 = bla fpvUpdraft
+
+; ==================================================================================
+; A model was just animated: the DLL puts a radio in Link's hands. r31 = the model, any other one is left alone.
+
+fpvSkeleton:
+lbz r10, 0xc4(r31) ; replaced instruction
+lis r12, fpvActive@ha
+lwz r12, fpvActive@l(r12)
+cmpwi r12, 1
+bnelr
+mr r3, r31
+lis r12, import.coreinit.hook_FpvSkeleton@ha
+addi r12, r12, import.coreinit.hook_FpvSkeleton@l
+mtctr r12
+bctr
+
+0x03997268 = bla fpvSkeleton
+
+; ==================================================================================
+; The game finished a picture: the DLL notes where everything is in it, to draw over that one and not over another.
+
+fpvSwap:
+stwu r1, -0x20(r1)
+mflr r0
+stw r0, 0x24(r1)
+bla import.coreinit.hook_FpvSwap
+lwz r0, 0x24(r1)
+mtlr r0
+addi r1, r1, 0x20
+lis r12, import.gx2.GX2SwapScanBuffers@ha
+addi r12, r12, import.gx2.GX2SwapScanBuffers@l
+mtctr r12
+bctr
+
+0x0309D13C = bla fpvSwap
+0x031FAB1C = bla fpvSwap

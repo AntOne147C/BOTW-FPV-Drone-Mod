@@ -2,6 +2,7 @@
 #include <vector>
 
 #include "airframe.h"
+#include "drone.h"
 #include "vec.h"
 
 // The 3D models, at the size of real drones. X right, Y up, Z back, in metres.
@@ -28,3 +29,12 @@ struct Mesh {
 };
 
 const Mesh& meshOf(Model model);
+const Mesh& madaMesh();
+
+// What Link wears and holds during a flight, at his size. The goggles look ahead, their centre is in front of his eyes.
+const Mesh& gogglesMesh();
+// The radio lies flat: Y comes out of its front, Z goes towards the pilot.
+const Mesh& radioMesh();
+const Mesh& stickMesh(); // one of its sticks, along Y
+DronePose stickPose(const DronePose& radio, bool left, const Sticks& sticks);
+Vec3 stickTip(bool left, const Sticks& sticks); // where a thumb goes

@@ -68,6 +68,30 @@ struct Builder {
             face(start, start + 1, start + 2, color);
         }
     }
+    // A box with round edges
+    void pad(Vec3 centre, Vec3 half, float round, Vec3 color) {
+        constexpr int kRings = 9, kSides = 16;
+        const auto corner = [&](int ring, int side) {
+            const float a = kPi / 2 - kPi * ring / kRings, b = 2 * kPi * (side + 0.5f) / kSides;
+            const Vec3 way{ std::cos(a) * std::cos(b), std::sin(a), std::cos(a) * std::sin(b) };
+            const Vec3 inner{ std::copysign(half.x - round, std::cos(b)), std::copysign(half.y - round, std::sin(a)), std::copysign(half.z - round, std::sin(b)) };
+            return point(centre + inner + way * round, normalize(way));
+        };
+        for (int i = 0; i < kRings; ++i) {
+            for (int j = 0; j < kSides; ++j) {
+                const int k = corner(i, j);
+                corner(i + 1, j);
+                corner(i + 1, j + 1);
+                corner(i, j + 1);
+                face(k, k + 1, k + 2, color);
+                face(k, k + 2, k + 3, color);
+            }
+        }
+        for (float s : { 1.0f, -1.0f }) {
+            const float x = half.x - round, z = half.z - round, y = centre.y + half.y * s;
+            quad({ centre.x - x, y, centre.z - z }, { centre.x + x, y, centre.z - z }, { centre.x + x, y, centre.z + z }, { centre.x - x, y, centre.z + z }, { 0, s, 0 }, color);
+        }
+    }
     void ball(Vec3 centre, Vec3 radius, Vec3 color, int sides = 20, bool top = false) {
         const int rings = top ? sides / 4 : sides / 2;
         const auto at = [&](int ring, int side) {
@@ -495,6 +519,229 @@ Mesh realDrone(int resource, const Blades* blades = nullptr) {
     return b.mesh;
 }
 
+constexpr Vec3 kShell{ 0.78f, 0.79f, 0.80f }, kRubber{ 0.07f, 0.073f, 0.08f }, kGraphite{ 0.15f, 0.16f, 0.18f }, kPlate{ 0.27f, 0.285f, 0.31f }, kSteel{ 0.66f, 0.68f, 0.70f },
+    kLit{ 0.25f, 0.85f, 1.0f }, kOrange{ 0.95f, 0.36f, 0.06f };
+
+Vec3 between(Vec3 a, Vec3 b, float t) { return a + (b - a) * std::clamp(t, 0.0f, 1.0f); }
+float smooth(float from, float to, float x) {
+    const float t = std::clamp((x - from) / (to - from), 0.0f, 1.0f);
+    return t * t * (3 - 2 * t);
+}
+
+// A curved surface: at(u, v) with both from 0 to 1, its normals on the side of `outside`. color(u, v), at the middle of each piece.
+template <typename At, typename Color>
+void surface(Builder& b, int across, int along, Vec3 inside, At at, Color color) {
+    const int first = static_cast<int>(b.mesh.vertices.size());
+    for (int j = 0; j <= along; ++j) {
+        for (int i = 0; i <= across; ++i) {
+            const float u = static_cast<float>(i) / across, v = static_cast<float>(j) / along;
+            constexpr float kStep = 0.004f;
+            const Vec3 p = at(u, v), du = at(u + kStep, v) - at(u - kStep, v), dv = at(u, std::min(1.0f, v + kStep)) - at(u, std::max(0.0f, v - kStep));
+            Vec3 n = normalize(cross(du, dv), p - inside);
+            if (dot(n, p - inside) < 0) n = -n;
+            b.point(p, n);
+        }
+    }
+    for (int j = 0; j < along; ++j) {
+        for (int i = 0; i < across; ++i) {
+            const int k = first + j * (across + 1) + i;
+            const Vec3 c = color((i + 0.5f) / across, (j + 0.5f) / along);
+            b.face(k, k + 1, k + across + 2, c);
+            b.face(k, k + across + 2, k + across + 1, c);
+        }
+    }
+}
+// A round square: 1 = a diamond, 2 = a circle, more = squarer
+Vec3 squircle(float turn, float squareness) {
+    const float c = std::cos(turn * 2 * kPi), s = std::sin(turn * 2 * kPi), e = 2 / squareness;
+    return { std::copysign(std::pow(std::fabs(c), e), c), std::copysign(std::pow(std::fabs(s), e), s), 0 };
+}
+struct Slice { float at, x, y, square; }; // of a shape cut in slices, from one end to the other
+Slice sliceAt(std::span<const Slice> slices, float v) {
+    const float f = std::clamp(v, 0.0f, 1.0f) * (slices.size() - 1);
+    const size_t i = std::min(slices.size() - 2, static_cast<size_t>(f));
+    const Slice &a = slices[i], &b = slices[i + 1];
+    const float t = f - i;
+    return { a.at + (b.at - a.at) * t, a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.square + (b.square - a.square) * t };
+}
+
+Mesh goggles() {
+    Builder b;
+    // It follows the curve of a face, with room for a nose.
+    const auto bent = [](Vec3 p) {
+        p.z += p.x * p.x * 3.6f;
+        if (p.y < 0) p.y *= 1 - 0.45f * std::exp(-p.x * p.x / 0.0005f) * smooth(-0.045f, 0.01f, p.z);
+        return p;
+    };
+    const auto shell = [&](std::span<const Slice> slices, int along, auto color) {
+        surface(b, 44, along, { 0, 0, 0.0f }, [&](float u, float v) {
+            const Slice s = sliceAt(slices, v);
+            const Vec3 way = squircle(u, s.square);
+            return bent({ way.x * s.x, way.y * s.y, s.at });
+        }, color);
+    };
+    const auto plain = [](Vec3 color) { return [color](float, float) { return color; }; };
+
+    constexpr Slice kFoam[] = { { 0.034f, 0.066f, 0.030f, 3 }, { 0.034f, 0.074f, 0.037f, 3 }, { 0.026f, 0.077f, 0.040f, 3 }, { 0.012f, 0.075f, 0.038f, 3 } };
+    b.shine = 0.05f;
+    shell(kFoam, 3, plain(kRubber));
+    constexpr Slice kBody[] = { { 0.018f, 0.072f, 0.036f, 3.2f }, { 0.017f, 0.0800f, 0.0420f, 3.4f }, { 0.012f, 0.0815f, 0.0435f, 3.4f }, { -0.006f, 0.0815f, 0.0435f, 3.5f },
+        { -0.022f, 0.0795f, 0.0420f, 3.6f }, { -0.034f, 0.0755f, 0.0390f, 3.6f }, { -0.041f, 0.0705f, 0.0345f, 3.6f }, { -0.0425f, 0.0640f, 0.0290f, 3.6f } };
+    b.shine = 0.35f;
+    shell(kBody, 14, [](float u, float v) { // light above, dark below, an orange line between them
+        const float up = std::sin(u * 2 * kPi);
+        return v < 0.17f ? kGraphite : std::fabs(up + 0.18f) < 0.10f ? kOrange : up > 0 ? kShell : up > -0.18f ? kShell : kGraphite;
+    });
+    constexpr Slice kFrame[] = { { -0.038f, 0.0665f, 0.0315f, 3.8f }, { -0.0455f, 0.0660f, 0.0310f, 3.8f }, { -0.0475f, 0.0640f, 0.0290f, 3.8f }, { -0.0470f, 0.0600f, 0.0250f, 3.8f } };
+    shell(kFrame, 3, plain(kGraphite));
+    // The glass, with the sky in it
+    static constexpr Slice kVisor[] = { { -0.0455f, 0.0605f, 0.0255f, 3.8f }, { -0.0490f, 0.0570f, 0.0225f, 3.6f }, { -0.0515f, 0.0440f, 0.0160f, 3.0f }, { -0.0525f, 0.0220f, 0.0080f, 2.4f }, { -0.0528f, 0.0002f, 0.0001f, 2 } };
+    b.shine = 1;
+    shell(kVisor, 12, [&](float u, float v) {
+        const Slice s = sliceAt(kVisor, v);
+        const Vec3 way = squircle(u, s.square);
+        const float x = way.x * s.x, y = way.y * s.y, slant = x + y * 0.7f;
+        const Vec3 sky = between({ 0.015f, 0.03f, 0.055f }, { 0.05f, 0.21f, 0.33f }, y / 0.045f + 0.45f);
+        return (slant > -0.036f && slant < -0.020f) || (slant > -0.014f && slant < -0.009f) ? between(sky, { 0.65f, 0.88f, 0.98f }, 0.45f + y * 12) : sky;
+    });
+    b.shine = 0.2f;
+    for (float x : { -1.0f, 1.0f }) {
+        // Air slots and the wheel that sets the focus
+        for (int i = 0; i < 3; ++i) b.box(bent({ x * 0.0815f, 0.010f, 0.008f - i * 0.008f }), { 0.0012f, 0.010f, 0.0018f }, kBlack);
+        b.bar({ x * 0.034f, -0.040f, -0.014f }, { x * 0.034f, -0.047f, -0.014f }, 0.0085f, 0.0080f, kRubber, 18);
+        b.bar({ x * 0.034f, -0.047f, -0.014f }, { x * 0.034f, -0.0478f, -0.014f }, 0.0050f, 0.0050f, kOrange, 14);
+        // An antenna: a brass foot, a stem and its round head
+        const Vec3 foot = bent({ x * 0.062f, 0.037f, -0.012f }), way = normalize({ x * 0.42f, 1, 0.10f });
+        const auto up = [&](float at) { return foot + way * at; };
+        b.shine = 0.6f;
+        b.bar(up(0), up(0.010f), 0.0050f, 0.0050f, { 0.80f, 0.60f, 0.24f }, 6);
+        b.shine = 0.2f;
+        b.bar(up(0.010f), up(0.040f), 0.0026f, 0.0022f, kBlack, 10);
+        b.bar(up(0.038f), up(0.042f), 0.0060f, 0.0118f, kGraphite, 20);
+        b.bar(up(0.042f), up(0.052f), 0.0118f, 0.0118f, kOrange, 20);
+        b.bar(up(0.052f), up(0.056f), 0.0118f, 0.0070f, kOrange, 20);
+        b.pad(bent({ x * 0.0835f, 0.001f, 0.010f }) + Vec3{ x * 0.001f, 0, 0.012f }, { 0.0045f, 0.0215f, 0.013f }, 0.004f, kGraphite); // where the strap starts
+    }
+    // The strap, all around his head
+    const auto strap = [](float t) {
+        const float a = kPi * t; // from his right ear to the left one, by the back
+        return Vec3{ std::cos(a) * (0.0865f + 0.018f * std::sin(a)), 0.001f + 0.015f * std::sin(a), 0.036f + std::sin(a) * 0.189f };
+    };
+    const auto band = [&](float half, float thick, Vec3 color, float middle) {
+        surface(b, 8, 40, {}, [&](float u, float v) {
+            const Vec3 way = squircle(u, 6), p = strap(v), ahead = normalize(strap(v + 0.01f) - strap(v - 0.01f)), side = normalize(cross({ 0, 1, 0 }, ahead));
+            return p + side * (way.x * thick) + Vec3{ 0, middle + way.y * half, 0 };
+        }, plain(color));
+    };
+    b.shine = 0.05f;
+    band(0.0190f, 0.0022f, kRubber, 0);
+    band(0.0022f, 0.0029f, kOrange, 0.0115f);
+    band(0.0022f, 0.0029f, kOrange, -0.0115f);
+    return b.mesh;
+}
+
+constexpr float kStickX = 0.044f, kStickZ = -0.016f, kFaceY = 0.017f;
+Builder radioBody() {
+    Builder b;
+    // Seen from above: a round square, with two grips towards the pilot
+    const auto outline = [](float u, float grow, float y) {
+        const Vec3 way = squircle(u, 4.2f);
+        const float side = smooth(0.40f, 0.85f, std::fabs(way.x));
+        Vec3 p{ way.x * (0.0870f + grow), y, way.y * (0.0560f + grow) };
+        if (p.z > 0) {
+            p.z *= 0.88f + 0.62f * side;
+            const float grip = side * smooth(0.005f, 0.05f, p.z);
+            p.x *= 1 + 0.05f * grip;
+            p.y -= grip * (y < 0 ? 0.017f : 0.004f);
+        }
+        return p;
+    };
+    const auto shell = [&](std::span<const Slice> slices, int along, auto color) { // at = height, x = how much wider
+        surface(b, 64, along, {}, [&](float u, float v) {
+            const Slice s = sliceAt(slices, v);
+            Vec3 p = outline(u, s.x, s.at);
+            p.x *= s.y;
+            p.z *= s.y;
+            return p;
+        }, color);
+    };
+    constexpr Slice kBody[] = { { -0.0180f, -0.012f, 0.0f, 0 }, { -0.0180f, -0.012f, 1, 0 }, { -0.0150f, -0.004f, 1, 0 }, { -0.0100f, 0, 1, 0 }, { 0.0000f, 0.0005f, 1, 0 },
+        { 0.0060f, 0, 1, 0 }, { 0.0125f, -0.0025f, 1, 0 }, { 0.0160f, -0.007f, 1, 0 }, { 0.0162f, -0.010f, 1, 0 }, { 0.0162f, -0.010f, 0.0f, 0 } };
+    b.shine = 0.2f;
+    shell(kBody, 18, [&](float u, float v) {
+        const Vec3 p = outline(u, 0, 0);
+        const bool grip = p.z > 0.028f && std::fabs(p.x) > 0.050f;
+        return v > 0.86f ? kPlate : v > 0.42f && v < 0.52f ? kOrange : grip ? kRubber : kGraphite;
+    });
+    for (float x : { -1.0f, 1.0f }) {
+        // The gimbal: a metal ring around a deep black bowl
+        const Vec3 centre{ x * kStickX, 0, kStickZ };
+        const auto ring = [&](float from, float fromY, float to, float toY, Vec3 color) {
+            surface(b, 36, 1, centre + Vec3{ 0, -0.05f, 0 }, [&](float u, float v) {
+                const float radius = from + (to - from) * v;
+                return centre + Vec3{ std::cos(u * 2 * kPi) * radius, fromY + (toY - fromY) * v, std::sin(u * 2 * kPi) * radius };
+            }, [color](float, float) { return color; });
+        };
+        b.shine = 0.7f;
+        ring(0.0275f, 0.0160f, 0.0265f, 0.0195f, kSteel);
+        ring(0.0265f, 0.0195f, 0.0232f, 0.0195f, kSteel);
+        b.shine = 0.15f;
+        ring(0.0232f, 0.0195f, 0.0215f, 0.0168f, kBlack);
+        ring(0.0215f, 0.0168f, 0.0f, 0.0168f, kBlack);
+        ring(0.0150f, 0.0171f, 0.0136f, 0.0171f, kPlate);
+        // Trims, beside and below
+        b.pad({ x * 0.0125f, 0.0165f, -0.018f }, { 0.0022f, 0.0014f, 0.0105f }, 0.0012f, kBlack);
+        b.pad({ x * 0.0125f, 0.0180f, -0.016f }, { 0.0026f, 0.0016f, 0.0024f }, 0.0012f, kSteel);
+        b.pad({ x * 0.0440f, 0.0165f, 0.0165f }, { 0.0105f, 0.0014f, 0.0022f }, 0.0012f, kBlack);
+        b.pad({ x * 0.0420f, 0.0180f, 0.0165f }, { 0.0024f, 0.0016f, 0.0026f }, 0.0012f, kSteel);
+        // Switches on the top edge
+        const float lean[2] = { 0.006f, -0.004f };
+        for (int i = 0; i < 2; ++i) {
+            const Vec3 foot{ x * (0.050f + i * 0.020f), 0.010f, -0.050f + i * 0.003f }, tip = foot + Vec3{ x * 0.001f, 0.0195f, lean[i] - 0.004f };
+            b.shine = 0.6f;
+            b.bar(foot, foot + Vec3{ 0, 0.0065f, 0 }, 0.0058f, 0.0052f, kSteel, 6);
+            b.bar(foot, tip, 0.0019f, 0.0024f, kSteel, 10);
+            b.ball(tip, { 0.0030f, 0.0030f, 0.0030f }, i ? kSteel : kOrange, 10);
+        }
+        b.shine = 0.3f;
+        b.bar({ x * 0.080f, 0.001f, -0.040f }, { x * 0.0905f, 0.001f, -0.040f }, 0.0085f, 0.0080f, kRubber, 18); // a wheel on each side
+        for (int i = 0; i < 2; ++i) b.pad({ x * 0.0395f, 0.0172f, 0.031f + i * 0.0095f }, { 0.0052f, 0.0016f, 0.0030f }, 0.0014f, i ? kPlate * 0.55f : kRubber); // buttons
+    }
+    // The screen: what the drone sees, with its display
+    b.shine = 0.6f;
+    b.pad({ 0, 0.0165f, 0.0335f }, { 0.0315f, 0.0024f, 0.0175f }, 0.0020f, kBlack);
+    b.glow = 0.9f;
+    surface(b, 28, 16, { 0, 0, 0.033f }, [](float u, float v) { return Vec3{ (u - 0.5f) * 0.056f, 0.0192f, 0.0335f + (v - 0.5f) * 0.030f }; }, [](float u, float v) {
+        const float horizon = 0.50f + (u - 0.5f) * 0.22f, hill = horizon - 0.10f * std::exp(-std::pow((u - 0.72f) * 7, 2.0f));
+        if (std::fabs(v - 0.5f) < 0.035f && std::fabs(u - 0.5f) > 0.08f && std::fabs(u - 0.5f) < 0.22f) return Vec3{ 1, 1, 1 };
+        if (v < 0.13f && (u < 0.24f || u > 0.80f)) return Vec3{ 1, 1, 1 };
+        if (v > 0.86f && u < 0.30f) return kOrange;
+        return v < hill ? between({ 0.16f, 0.45f, 0.85f }, { 0.62f, 0.85f, 0.95f }, v / 0.5f) : v < horizon ? Vec3{ 0.25f, 0.42f, 0.38f } : between({ 0.42f, 0.66f, 0.20f }, { 0.20f, 0.42f, 0.12f }, (v - horizon) * 2);
+    });
+    b.glow = 0.6f;
+    b.bar({ 0, 0.0160f, 0.0040f }, { 0, 0.0185f, 0.0040f }, 0.0062f, 0.0056f, kOrange, 18); // the power button
+    b.glow = 0;
+    // The handle, and the antenna folded over it
+    b.shine = 0.6f;
+    for (float x : { -1.0f, 1.0f }) b.bar({ x * 0.030f, 0.006f, -0.052f }, { x * 0.026f, 0.012f, -0.070f }, 0.0034f, 0.0032f, kSteel, 10);
+    b.bar({ -0.027f, 0.012f, -0.070f }, { 0.027f, 0.012f, -0.070f }, 0.0034f, 0.0034f, kSteel, 12);
+    b.shine = 0.15f;
+    b.bar({ 0, 0.002f, -0.052f }, { 0, 0.002f, -0.076f }, 0.0058f, 0.0050f, kRubber, 14);
+    b.pad({ 0, 0.004f, -0.082f }, { 0.040f, 0.0036f, 0.0070f }, 0.0034f, kRubber);
+    for (float x : { -1.0f, 1.0f }) b.pad({ x * 0.036f, 0.004f, -0.082f }, { 0.0030f, 0.0040f, 0.0074f }, 0.0030f, kOrange);
+    return b;
+}
+
+// A stick along Y, from its pivot. `length` = up to the thumb
+Builder stick(float length) {
+    Builder b;
+    b.shine = 0.6f;
+    b.ball({ 0, 0, 0 }, { 0.0088f, 0.0052f, 0.0088f }, kGraphite, 16, true);
+    b.bar({ 0, 0, 0 }, { 0, length * 0.70f, 0 }, 0.0022f, 0.0022f, kSteel, 10);
+    b.bar({ 0, length * 0.62f, 0 }, { 0, length * 0.94f, 0 }, 0.0036f, 0.0046f, kOrange, 14);
+    b.bar({ 0, length * 0.94f, 0 }, { 0, length, 0 }, 0.0046f, 0.0036f, kOrange, 14);
+    return b;
+}
 Mesh finish(Mesh mesh) {
     std::stable_partition(mesh.triangles.begin(), mesh.triangles.end(), [](const Mesh::Triangle& t) { return t.alpha >= 1; });
     for (const Mesh::Vertex& v : mesh.vertices) mesh.reach = std::max(mesh.reach, length(v.pos));
@@ -508,4 +755,41 @@ const Mesh& meshOf(Model model) {
         finish(realDrone(MESH_RACER, &racing)), finish(realDrone(MESH_LONG_RANGE)), finish(realDrone(MESH_CAMERA_DRONE)), finish(sheikahGuardian()) };
     static_assert(std::size(meshes) == static_cast<size_t>(Model::Count));
     return meshes[static_cast<int>(model)];
+}
+
+const Mesh& madaMesh() {
+    static const Mesh mesh = finish(realDrone(MESH_MADA));
+    return mesh;
+}
+
+const Mesh& gogglesMesh() {
+    static const Mesh mesh = finish(goggles());
+    return mesh;
+}
+
+static Vec3 stickFoot(bool left) { return { left ? -kStickX : kStickX, kFaceY, kStickZ }; }
+
+Vec3 stickTip(bool left, const Sticks& sticks) {
+    constexpr float kLean = 0.013f;
+    const float x = std::clamp(left ? sticks.yaw : sticks.roll, -1.0f, 1.0f), y = std::clamp(left ? sticks.throttle : sticks.pitch, -1.0f, 1.0f);
+    return { (left ? -kStickX : kStickX) + x * kLean, kFaceY + 0.021f, kStickZ - y * kLean };
+}
+
+const Mesh& radioMesh() {
+    static const Mesh mesh = finish(radioBody().mesh);
+    return mesh;
+}
+
+const Mesh& stickMesh() {
+    static const Mesh mesh = finish(stick(length(stickTip(true, {}) - stickFoot(true))).mesh);
+    return mesh;
+}
+
+DronePose stickPose(const DronePose& radio, bool left, const Sticks& sticks) {
+    const auto place = [&](Vec3 p) { return radio.right() * p.x + radio.up * p.y - radio.fwd * p.z; };
+    DronePose out;
+    out.pos = radio.pos + place(stickFoot(left));
+    out.up = normalize(place(stickTip(left, sticks) - stickFoot(left)));
+    out.fwd = normalize(cross(out.up, radio.right()));
+    return out;
 }

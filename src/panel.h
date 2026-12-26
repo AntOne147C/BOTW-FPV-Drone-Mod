@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 #include "menu.h"
@@ -8,6 +9,14 @@
 struct Panel {
     int width = 0, height = 0;
     std::vector<uint32_t> pixels; // B, G, R, A bytes, top row first
+    uint64_t version = 0;         // when it isn't 0, two pictures with the same one are the same
+};
+uint64_t newVersion();
+
+// A picture shown again and again, at this place from the top left corner of the screen
+struct Shown {
+    std::shared_ptr<const Panel> panel;
+    int x = 0, y = 0;
 };
 
 // Where the points of a picture are in the game's world, so that what stands in front hides them. The picture is

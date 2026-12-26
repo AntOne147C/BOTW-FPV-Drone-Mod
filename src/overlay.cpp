@@ -15,6 +15,7 @@
 #include "hooks.h"
 #include "log.h"
 #include "panel.h"
+#include "profile.h"
 #include "recorder.h"
 #include "shaders.h"
 
@@ -33,7 +34,7 @@ namespace {
     X(CmdBindDescriptorSets) X(CmdPushConstants) X(CmdSetViewport) X(CmdSetScissor) X(CmdDraw) \
     X(CmdDrawIndexed) X(CmdBlitImage) X(CmdCopyImageToBuffer) X(DeviceWaitIdle) X(CmdBeginRenderingKHR) X(CmdEndRenderingKHR)
 
-constexpr uint32_t kMostPictures = 10; // drone, its shadow, six blocks of flight display, menu, video being recorded
+constexpr uint32_t kMostPictures = 20; // drone and what Link wears, their shadow, sights, blocks of flight display, menu, video being recorded
 
 struct Picture { // to show at this place, from the top left corner
     const Panel* panel;
@@ -56,19 +57,37 @@ struct Texture {
     VkImageView view = VK_NULL_HANDLE;
     VkDescriptorSet set = VK_NULL_HANDLE;
     int width = 0, height = 0;
+    uint64_t version = 0; // of the picture it has
 };
 
-struct Frame { // one per swapchain image
-    VkImageView view = VK_NULL_HANDLE;
-    VkFramebuffer target = VK_NULL_HANDLE;
-    VkCommandBuffer commands = VK_NULL_HANDLE;
-    VkFence fence = VK_NULL_HANDLE;
-    VkSemaphore done = VK_NULL_HANDLE;
+// What the pictures of one frame need
+struct Room {
     VkBuffer buffer = VK_NULL_HANDLE; // the pictures on their way to the textures
     VkDeviceMemory memory = VK_NULL_HANDLE;
     void* mapped = nullptr;
     VkDeviceSize size = 0;
-    Texture textures[kMostPictures];
+    std::vector<Texture> textures;
+    VkFence fence = VK_NULL_HANDLE;
+};
+
+struct Frame : Room { // one per swapchain image
+    VkImageView view = VK_NULL_HANDLE;
+    VkFramebuffer target = VK_NULL_HANDLE;
+    VkCommandBuffer commands = VK_NULL_HANDLE;
+    VkSemaphore done = VK_NULL_HANDLE;
+};
+
+// The window's picture turns colours into sRGB by itself: the textures must do the opposite when read.
+bool isSrgb(VkFormat format) { return format == VK_FORMAT_B8G8R8A8_SRGB || format == VK_FORMAT_R8G8B8A8_SRGB; }
+VkFormat textureFormat(VkFormat target) { return isSrgb(target) ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_B8G8R8A8_UNORM; }
+
+// Draws see-through pictures on others of one format
+struct Pen {
+    VkRenderPass pass = VK_NULL_HANDLE;
+    VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
+    VkDescriptorPool sets = VK_NULL_HANDLE;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkPipeline pipeline = VK_NULL_HANDLE, deepPipeline = VK_NULL_HANDLE;
 };
 
 struct Swapchain {
@@ -80,16 +99,10 @@ struct Swapchain {
     std::vector<VkImage> images;
     uint32_t family = 0;
     VkCommandPool pool = VK_NULL_HANDLE;
-    VkRenderPass pass = VK_NULL_HANDLE;
-    VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
-    VkDescriptorPool sets = VK_NULL_HANDLE;
-    VkPipelineLayout layout = VK_NULL_HANDLE;
-    VkPipeline pipeline = VK_NULL_HANDLE, deepPipeline = VK_NULL_HANDLE;
+    Pen pen;
     std::vector<Frame> frames;
 
-    bool srgb() const { return format == VK_FORMAT_B8G8R8A8_SRGB || format == VK_FORMAT_R8G8B8A8_SRGB; }
-    // The window's picture turns colours into sRGB by itself: the textures must do the opposite when read.
-    VkFormat textureFormat() const { return srgb() ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_B8G8R8A8_UNORM; }
+    bool srgb() const { return isSrgb(format); }
 };
 
 // The depth pictures the game draws with, to find the one of the world: things in front of the drone hide it.
@@ -111,10 +124,83 @@ struct WorldDepth {
 struct DepthTracker {
     std::mutex mutex; // when both are needed, after s_mutex
     std::unordered_map<VkImage, DepthPicture> images;
+    VkImage world = VK_NULL_HANDLE; // the one of the world, once it was found
     std::unordered_map<VkImageView, VkImage> views;
     std::unordered_map<VkFramebuffer, VkImage> targets;
     VkImage drawnOn = VK_NULL_HANDLE; // by the render pass being recorded
     uint32_t draws = 0;               // in it
+};
+
+// The game draws the world on its last picture at once, then its interface over it: texts, hearts, buttons, map. The drone
+// goes in between, so that they pass in front of it as they do for Link. It is drawn among Cemu's own commands, which must
+// not notice: what they had set is set again after.
+struct GamePicture {
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    VkExtent2D extent{};
+    VkImageView ours = VK_NULL_HANDLE;
+    VkFramebuffer target = VK_NULL_HANDLE;
+};
+struct UnderInterface {
+    static constexpr uint32_t kRooms = 4, kPictures = 8;
+    enum class State { Free, Drawn, Sent }; // Drawn: in commands Cemu still has to send
+    struct Slot : Room { State state = State::Free; };
+
+    std::mutex mutex; // when both are needed, after s_mutex
+    std::unordered_map<VkImage, GamePicture> images; // the ones shaped like the screen
+    std::unordered_map<VkImageView, VkImage> views;
+    std::unordered_map<VkFramebuffer, VkImage> targets;
+    // All that follows is only for the thread that draws
+    VkImage on = VK_NULL_HANDLE;       // drawn on now, if it is one of them
+    VkImage last = VK_NULL_HANDLE;     // drawn on last
+    VkImage shown = VK_NULL_HANDLE;    // the one the window showed
+    uint32_t same = 0, draws = 0;      // pictures in a row it was that one, what was drawn on it since
+    bool done = false;                 // nothing more to do before the next picture
+    bool drawn = false, drone = false; // its part of this one is there, and the drone itself is seen
+    VkSwapchainKHR window = VK_NULL_HANDLE;
+    uint32_t otherWindow = 1000;       // pictures since another one was shown
+    Pen pen;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    VkFormat windowFormat = VK_FORMAT_UNDEFINED;
+    VkFormat textures = VK_FORMAT_UNDEFINED;
+    bool failed = false;
+    Slot slots[kRooms];
+
+    // What Cemu's commands have set
+    template <class T, uint32_t kMost> struct Few { // they are set thousands of times per picture: nothing is allocated
+        T values[kMost];
+        uint32_t count = 0;
+        void assign(const T* from, uint32_t many) {
+            count = std::min(many, kMost); // Cemu never has as many
+            std::copy(from, from + count, values);
+        }
+    };
+    struct Sets { VkPipelineLayout layout; uint32_t first; Few<VkDescriptorSet, 8> sets; Few<uint32_t, 32> offsets; };
+    struct Constants { VkPipelineLayout layout; VkShaderStageFlags stages; uint32_t offset; Few<uint8_t, 256> bytes; };
+    VkCommandBuffer commands = VK_NULL_HANDLE;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    std::vector<Sets> sets;
+    std::vector<Constants> constants;
+    VkViewport viewport{};
+    VkRect2D scissor{};
+    bool hasViewport = false, hasScissor = false;
+    // and the pass they are in
+    bool dynamic = false;
+    VkRenderPassBeginInfo pass{};
+    VkRenderingInfo rendering{};
+    std::vector<VkRenderingAttachmentInfo> colors;
+    VkRenderingAttachmentInfo depth{}, stencil{};
+
+    void use(VkCommandBuffer now) {
+        if (now == commands) return;
+        commands = now;
+        forget();
+    }
+    void forget() {
+        pipeline = VK_NULL_HANDLE;
+        sets.clear();
+        constants.clear();
+        hasViewport = hasScissor = false;
+    }
 };
 
 // A picture on its way to the video
@@ -144,6 +230,7 @@ struct Device {
     std::map<VkQueue, uint32_t> queues; // and their family
     std::map<VkSwapchainKHR, Swapchain> swapchains;
     DepthTracker depth;
+    UnderInterface under;
     Film film;
 };
 Recorder& s_recorder = *new Recorder; // finished with the device, never destroyed: its thread may still use it
@@ -152,10 +239,10 @@ bool s_wasReady = false;
 std::mutex s_mutex;
 std::map<void*, std::shared_ptr<Device>> s_devices;
 std::vector<Menu::Line> s_lines;
-Panel s_panel;
+Panel s_panel, s_map; // the menu, and its page of the buttons and keys
+uint64_t s_mapLook = 0;
 int s_paintedFor = 0;
-Hud s_hud;
-std::chrono::steady_clock::time_point s_hudTime;
+HudPainter& s_hud = *new HudPainter; // never destroyed: its thread uses it
 
 std::shared_ptr<Device> find(const void* handle) {
     std::scoped_lock lock(s_mutex);
@@ -181,44 +268,49 @@ void destroyTexture(Device& d, Texture& t) {
     t = { .set = t.set };
 }
 
+void destroyRoom(Device& d, Room& room) {
+    if (room.fence) d.DestroyFence(d.handle, room.fence, nullptr);
+    if (room.buffer) d.DestroyBuffer(d.handle, room.buffer, nullptr);
+    if (room.memory) d.FreeMemory(d.handle, room.memory, nullptr);
+    for (Texture& t : room.textures) destroyTexture(d, t);
+    room = {};
+}
+
+void destroyPen(Device& d, Pen& pen) {
+    if (pen.pipeline) d.DestroyPipeline(d.handle, pen.pipeline, nullptr);
+    if (pen.deepPipeline) d.DestroyPipeline(d.handle, pen.deepPipeline, nullptr);
+    if (pen.layout) d.DestroyPipelineLayout(d.handle, pen.layout, nullptr);
+    if (pen.sets) d.DestroyDescriptorPool(d.handle, pen.sets, nullptr);
+    if (pen.setLayout) d.DestroyDescriptorSetLayout(d.handle, pen.setLayout, nullptr);
+    if (pen.pass) d.DestroyRenderPass(d.handle, pen.pass, nullptr);
+    pen = {};
+}
+
 void destroyFrames(Device& d, Swapchain& chain) {
     for (Frame& f : chain.frames) {
         if (f.fence) d.WaitForFences(d.handle, 1, &f.fence, VK_TRUE, 1000000000);
-        if (f.fence) d.DestroyFence(d.handle, f.fence, nullptr);
+        destroyRoom(d, f);
         if (f.done) d.DestroySemaphore(d.handle, f.done, nullptr);
-        if (f.buffer) d.DestroyBuffer(d.handle, f.buffer, nullptr);
-        if (f.memory) d.FreeMemory(d.handle, f.memory, nullptr);
-        for (Texture& t : f.textures) destroyTexture(d, t);
         if (f.target) d.DestroyFramebuffer(d.handle, f.target, nullptr);
         if (f.view) d.DestroyImageView(d.handle, f.view, nullptr);
     }
     chain.frames.clear();
-    if (chain.pipeline) d.DestroyPipeline(d.handle, chain.pipeline, nullptr);
-    if (chain.deepPipeline) d.DestroyPipeline(d.handle, chain.deepPipeline, nullptr);
-    if (chain.layout) d.DestroyPipelineLayout(d.handle, chain.layout, nullptr);
-    if (chain.sets) d.DestroyDescriptorPool(d.handle, chain.sets, nullptr);
-    if (chain.setLayout) d.DestroyDescriptorSetLayout(d.handle, chain.setLayout, nullptr);
-    if (chain.pass) d.DestroyRenderPass(d.handle, chain.pass, nullptr);
+    destroyPen(d, chain.pen);
     if (chain.pool) d.DestroyCommandPool(d.handle, chain.pool, nullptr);
-    chain.pipeline = chain.deepPipeline = VK_NULL_HANDLE;
-    chain.layout = VK_NULL_HANDLE;
-    chain.sets = VK_NULL_HANDLE;
-    chain.setLayout = VK_NULL_HANDLE;
-    chain.pass = VK_NULL_HANDLE;
     chain.pool = VK_NULL_HANDLE;
 }
 
-// Draws one see-through picture over what the game rendered.
-bool createPipeline(Device& d, Swapchain& chain, uint32_t frames) {
+// `between`: the layout of what is drawn on, before and after. `rooms` have so many `pictures` each.
+bool createPen(Device& d, Pen& pen, VkFormat format, VkImageLayout between, uint32_t rooms, uint32_t pictures) {
     VkAttachmentDescription screen{};
-    screen.format = chain.format;
+    screen.format = format;
     screen.samples = VK_SAMPLE_COUNT_1_BIT;
     screen.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
     screen.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     screen.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     screen.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-    screen.initialLayout = screen.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-    const VkAttachmentReference reference{ 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+    screen.initialLayout = screen.finalLayout = between;
+    const VkAttachmentReference reference{ 0, between == VK_IMAGE_LAYOUT_GENERAL ? between : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
     VkSubpassDescription subpass{};
     subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
     subpass.colorAttachmentCount = 1;
@@ -234,27 +326,27 @@ bool createPipeline(Device& d, Swapchain& chain, uint32_t frames) {
     pass.pSubpasses = &subpass;
     pass.dependencyCount = 1;
     pass.pDependencies = &before;
-    if (d.CreateRenderPass(d.handle, &pass, nullptr, &chain.pass) != VK_SUCCESS) return false;
+    if (d.CreateRenderPass(d.handle, &pass, nullptr, &pen.pass) != VK_SUCCESS) return false;
 
     const VkDescriptorSetLayoutBinding bindings[] = { { 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr },
         { 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr } }; // the picture, the depth of the world
     VkDescriptorSetLayoutCreateInfo setLayout{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
     setLayout.bindingCount = 2;
     setLayout.pBindings = bindings;
-    const VkDescriptorPoolSize room{ VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, frames * kMostPictures * 2 };
+    const VkDescriptorPoolSize room{ VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, rooms * pictures * 2 };
     VkDescriptorPoolCreateInfo sets{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
-    sets.maxSets = frames * kMostPictures;
+    sets.maxSets = rooms * pictures;
     sets.poolSizeCount = 1;
     sets.pPoolSizes = &room;
     const VkPushConstantRange constants{ VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(DeepConstants) };
     VkPipelineLayoutCreateInfo layout{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
     layout.setLayoutCount = 1;
-    layout.pSetLayouts = &chain.setLayout;
+    layout.pSetLayouts = &pen.setLayout;
     layout.pushConstantRangeCount = 1;
     layout.pPushConstantRanges = &constants;
-    if (d.CreateDescriptorSetLayout(d.handle, &setLayout, nullptr, &chain.setLayout) != VK_SUCCESS
-        || d.CreateDescriptorPool(d.handle, &sets, nullptr, &chain.sets) != VK_SUCCESS
-        || d.CreatePipelineLayout(d.handle, &layout, nullptr, &chain.layout) != VK_SUCCESS) return false;
+    if (d.CreateDescriptorSetLayout(d.handle, &setLayout, nullptr, &pen.setLayout) != VK_SUCCESS
+        || d.CreateDescriptorPool(d.handle, &sets, nullptr, &pen.sets) != VK_SUCCESS
+        || d.CreatePipelineLayout(d.handle, &layout, nullptr, &pen.layout) != VK_SUCCESS) return false;
 
     VkPipelineShaderStageCreateInfo stages[3]{};
     const auto stage = [&](int index, VkShaderStageFlagBits kind, const uint32_t* code, size_t size) {
@@ -290,9 +382,10 @@ bool createPipeline(Device& d, Swapchain& chain, uint32_t frames) {
     VkPipelineColorBlendStateCreateInfo blend{ VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
     blend.attachmentCount = 1;
     blend.pAttachments = &mix;
-    const VkDynamicState changing[] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+    // The last two are Cemu's: not used here, but a pipeline that fixed them would undo what it had set
+    const VkDynamicState changing[] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_BLEND_CONSTANTS, VK_DYNAMIC_STATE_DEPTH_BIAS };
     VkPipelineDynamicStateCreateInfo dynamic{ VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
-    dynamic.dynamicStateCount = 2;
+    dynamic.dynamicStateCount = 4;
     dynamic.pDynamicStates = changing;
     VkGraphicsPipelineCreateInfo pipeline{ VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
     pipeline.stageCount = 2;
@@ -304,12 +397,12 @@ bool createPipeline(Device& d, Swapchain& chain, uint32_t frames) {
     pipeline.pMultisampleState = &samples;
     pipeline.pColorBlendState = &blend;
     pipeline.pDynamicState = &dynamic;
-    pipeline.layout = chain.layout;
-    pipeline.renderPass = chain.pass;
-    ready = ready && d.CreateGraphicsPipelines(d.handle, VK_NULL_HANDLE, 1, &pipeline, nullptr, &chain.pipeline) == VK_SUCCESS;
+    pipeline.layout = pen.layout;
+    pipeline.renderPass = pen.pass;
+    ready = ready && d.CreateGraphicsPipelines(d.handle, VK_NULL_HANDLE, 1, &pipeline, nullptr, &pen.pipeline) == VK_SUCCESS;
     const VkPipelineShaderStageCreateInfo deepStages[] = { stages[0], stages[2] };
     pipeline.pStages = deepStages;
-    ready = ready && d.CreateGraphicsPipelines(d.handle, VK_NULL_HANDLE, 1, &pipeline, nullptr, &chain.deepPipeline) == VK_SUCCESS;
+    ready = ready && d.CreateGraphicsPipelines(d.handle, VK_NULL_HANDLE, 1, &pipeline, nullptr, &pen.deepPipeline) == VK_SUCCESS;
     for (const auto& s : stages) {
         if (s.module) d.DestroyShaderModule(d.handle, s.module, nullptr);
     }
@@ -325,12 +418,38 @@ bool createView(Device& d, VkImage image, VkFormat format, VkImageView& view, Vk
     return d.CreateImageView(d.handle, &info, nullptr, &view) == VK_SUCCESS;
 }
 
+bool createRoom(Device& d, const Pen& pen, Room& room, uint32_t pictures) {
+    VkFenceCreateInfo fence{ VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    fence.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+    if (d.CreateFence(d.handle, &fence, nullptr, &room.fence) != VK_SUCCESS) return false;
+    room.textures.resize(pictures);
+    for (Texture& t : room.textures) {
+        VkDescriptorSetAllocateInfo set{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+        set.descriptorPool = pen.sets;
+        set.descriptorSetCount = 1;
+        set.pSetLayouts = &pen.setLayout;
+        if (d.AllocateDescriptorSets(d.handle, &set, &t.set) != VK_SUCCESS) return false;
+    }
+    return true;
+}
+
+bool createTarget(Device& d, const Pen& pen, VkImageView view, VkExtent2D extent, VkFramebuffer& out) {
+    VkFramebufferCreateInfo target{ VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO };
+    target.renderPass = pen.pass;
+    target.attachmentCount = 1;
+    target.pAttachments = &view;
+    target.width = extent.width;
+    target.height = extent.height;
+    target.layers = 1;
+    return d.CreateFramebuffer(d.handle, &target, nullptr, &out) == VK_SUCCESS;
+}
+
 bool createFrames(Device& d, VkSwapchainKHR handle, Swapchain& chain, uint32_t family) {
     uint32_t count = 0;
     if (d.GetSwapchainImagesKHR(d.handle, handle, &count, nullptr) != VK_SUCCESS || count == 0) return false;
     std::vector<VkImage> images(count);
     if (d.GetSwapchainImagesKHR(d.handle, handle, &count, images.data()) != VK_SUCCESS) return false;
-    if (!createPipeline(d, chain, count)) return false;
+    if (!createPen(d, chain.pen, chain.format, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, count, kMostPictures)) return false;
     chain.images = images;
 
     VkCommandPoolCreateInfo pool{ VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
@@ -345,30 +464,14 @@ bool createFrames(Device& d, VkSwapchainKHR handle, Swapchain& chain, uint32_t f
         allocate.commandPool = chain.pool;
         allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
         allocate.commandBufferCount = 1;
-        VkFenceCreateInfo fence{ VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
-        fence.flags = VK_FENCE_CREATE_SIGNALED_BIT;
         const VkSemaphoreCreateInfo semaphore{ VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
         if (d.AllocateCommandBuffers(d.handle, &allocate, &f.commands) != VK_SUCCESS
             || d.setLoaderData(d.handle, f.commands) != VK_SUCCESS // the loader doesn't know objects made by layers
-            || d.CreateFence(d.handle, &fence, nullptr, &f.fence) != VK_SUCCESS
+            || !createRoom(d, chain.pen, f, kMostPictures)
             || d.CreateSemaphore(d.handle, &semaphore, nullptr, &f.done) != VK_SUCCESS
-            || !createView(d, images[i], chain.format, f.view)) {
+            || !createView(d, images[i], chain.format, f.view)
+            || !createTarget(d, chain.pen, f.view, chain.extent, f.target)) {
             return false;
-        }
-        VkFramebufferCreateInfo target{ VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO };
-        target.renderPass = chain.pass;
-        target.attachmentCount = 1;
-        target.pAttachments = &f.view;
-        target.width = chain.extent.width;
-        target.height = chain.extent.height;
-        target.layers = 1;
-        if (d.CreateFramebuffer(d.handle, &target, nullptr, &f.target) != VK_SUCCESS) return false;
-        for (Texture& t : f.textures) {
-            VkDescriptorSetAllocateInfo set{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
-            set.descriptorPool = chain.sets;
-            set.descriptorSetCount = 1;
-            set.pSetLayouts = &chain.setLayout;
-            if (d.AllocateDescriptorSets(d.handle, &set, &t.set) != VK_SUCCESS) return false;
         }
     }
     return true;
@@ -414,7 +517,7 @@ bool resizeTexture(Device& d, Texture& t, VkFormat format, int width, int height
     return true;
 }
 
-bool reserve(Device& d, Frame& f, VkDeviceSize size) {
+bool reserve(Device& d, Room& f, VkDeviceSize size) {
     if (f.size >= size) return true;
     if (f.buffer) d.DestroyBuffer(d.handle, f.buffer, nullptr);
     if (f.memory) d.FreeMemory(d.handle, f.memory, nullptr);
@@ -491,13 +594,17 @@ VkRect2D gameArea(const Swapchain& chain) {
     return { { static_cast<int32_t>(chain.extent.width - width) / 2, static_cast<int32_t>(chain.extent.height - height) / 2 }, { width, height } };
 }
 
+Filmed s_filmed = Filmed::Everything; // in the video being made
+
 // Starts and stops the video. Returns where to put the picture of this frame, null = nowhere.
 Shot* pollFilm(Device& d, Swapchain& chain) {
     using Wish = RadioActions::Wish;
     const Wish wish = takeRecordWish();
     const bool running = s_recorder.busy();
+    if (!running) filming(false);
     if (running && (wish == Wish::Swap || wish == Wish::Off)) {
         s_recorder.stop();
+        filming(false);
     } else if (!running && (wish == Wish::Swap || wish == Wish::On)) {
         const VkRect2D area = gameArea(chain);
         const int width = static_cast<int>(std::min(1920u, area.extent.width)) / 32 * 32, height = width / 32 * 18; // both even
@@ -509,6 +616,7 @@ Shot* pollFilm(Device& d, Swapchain& chain) {
             return nullptr;
         }
         s_recorder.start(path, width, height, [path](const std::string& error) { recordingEnded(path, error); });
+        s_filmed = filming(true);
     }
     if (const bool ready = s_recorder.ready(); ready != s_wasReady) {
         s_wasReady = ready;
@@ -567,37 +675,36 @@ void copyShot(Device& d, VkCommandBuffer commands, const Swapchain& chain, VkIma
 }
 
 // Submits the drawing. The first `filmed` pictures are also in the video, taken in `shot` if there is one. The window's picture is then ready when the returned semaphore is signaled; null = nothing was submitted.
-VkSemaphore draw(Device& d, VkQueue queue, Swapchain& chain, uint32_t imageIndex, const std::vector<Picture>& pictures, size_t filmed, Shot* shot,
-    const WorldDepth& world, const VkPresentInfoKHR& present) {
-    Frame& f = chain.frames[imageIndex];
+// Cemu keeps its pictures in the general layout. Its next commands wait for ours to be done with them.
+void takeGamePicture(Device& d, VkCommandBuffer commands, VkImage image, VkImageAspectFlags kind, VkPipelineStageFlags since, VkAccessFlags before, VkPipelineStageFlags until, VkAccessFlags after) {
+    VkImageMemoryBarrier barrier{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+    barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image = image;
+    barrier.subresourceRange = { kind, 0, 1, 0, 1 };
+    barrier.oldLayout = barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    barrier.srcAccessMask = before;
+    barrier.dstAccessMask = after;
+    d.CmdPipelineBarrier(commands, since, until, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+}
+void takeDepth(Device& d, VkCommandBuffer commands, const WorldDepth& world, bool take) {
+    if (!world.view) return;
+    constexpr VkPipelineStageFlags kStages = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+    if (take) takeGamePicture(d, commands, world.image, VK_IMAGE_ASPECT_DEPTH_BIT, kStages, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+    else takeGamePicture(d, commands, world.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT, kStages, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+}
+
+// Sends the pictures to the graphics card. Only once the room's fence is signaled.
+bool upload(Device& d, VkCommandBuffer commands, Room& f, VkFormat format, const std::vector<Picture>& pictures) {
     VkDeviceSize size = 0;
     for (const Picture& p : pictures) size += p.panel->pixels.size() * 4;
-    if (d.WaitForFences(d.handle, 1, &f.fence, VK_TRUE, 1000000000) != VK_SUCCESS || !reserve(d, f, size)) {
-        return VK_NULL_HANDLE;
-    }
-    VkCommandBufferBeginInfo begin{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    if (d.BeginCommandBuffer(f.commands, &begin) != VK_SUCCESS) return VK_NULL_HANDLE;
-
-    // Cemu keeps its pictures in the general layout. Its next commands wait for ours to be done with it.
-    VkImageMemoryBarrier depth{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
-    depth.srcQueueFamilyIndex = depth.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    depth.image = world.image;
-    depth.subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1 };
-    depth.oldLayout = depth.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-    depth.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-    depth.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    constexpr VkPipelineStageFlags kDepthStages = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
-    if (world.view) d.CmdPipelineBarrier(f.commands, kDepthStages, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &depth);
-
+    if (!reserve(d, f, size)) return false;
     VkDeviceSize offset = 0;
     for (size_t i = 0; i < pictures.size(); ++i) {
         const Panel& panel = *pictures[i].panel;
         Texture& t = f.textures[i];
-        if (!resizeTexture(d, t, chain.textureFormat(), panel.width, panel.height)) {
-            chain.failed = true;
-            return VK_NULL_HANDLE;
-        }
+        if (!resizeTexture(d, t, format, panel.width, panel.height)) return false;
+        if (panel.version != 0 && t.version == panel.version) continue; // it is there already
+        t.version = panel.version;
         std::memcpy(static_cast<uint8_t*>(f.mapped) + offset, panel.pixels.data(), panel.pixels.size() * 4);
         VkImageMemoryBarrier barrier{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
         barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -606,77 +713,89 @@ VkSemaphore draw(Device& d, VkQueue queue, Swapchain& chain, uint32_t imageIndex
         barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        d.CmdPipelineBarrier(f.commands, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+        d.CmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
         VkBufferImageCopy copy{};
         copy.bufferOffset = offset;
         copy.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
         copy.imageExtent = { static_cast<uint32_t>(panel.width), static_cast<uint32_t>(panel.height), 1 };
-        d.CmdCopyBufferToImage(f.commands, f.buffer, t.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        d.CmdCopyBufferToImage(commands, f.buffer, t.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
         barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        d.CmdPipelineBarrier(f.commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+        d.CmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
         offset += panel.pixels.size() * 4;
     }
+    return true;
+}
 
-    const auto show = [&](size_t first, size_t end) {
-        if (first == end) return;
-        VkRenderPassBeginInfo pass{ VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
-        pass.renderPass = chain.pass;
-        pass.framebuffer = f.target;
-        pass.renderArea.extent = chain.extent;
-        d.CmdBeginRenderPass(f.commands, &pass, VK_SUBPASS_CONTENTS_INLINE);
-        const VkViewport viewport{ 0, 0, static_cast<float>(chain.extent.width), static_cast<float>(chain.extent.height), 0, 1 };
-        d.CmdSetViewport(f.commands, 0, 1, &viewport);
-        for (size_t i = first; i < end; ++i) {
-            const Picture& p = pictures[i];
-            const int32_t left = std::max(0, p.x), top = std::max(0, p.y);
-            const int32_t shown = p.depths ? p.panel->width / 2 : p.panel->width;
-            const int32_t right = std::min<int32_t>(p.x + shown, chain.extent.width), bottom = std::min<int32_t>(p.y + p.panel->height, chain.extent.height);
-            if (right <= left || bottom <= top) continue;
-            const VkRect2D area{ { left, top }, { static_cast<uint32_t>(right - left), static_cast<uint32_t>(bottom - top) } };
-            const bool deep = p.depths && world.view;
-            DeepConstants constants{ p.x, p.y, shown };
-            if (deep) {
-                constants.left = world.left;
-                constants.top = world.top;
-                constants.scaleX = world.extent.width / world.width;
-                constants.scaleY = world.extent.height / world.height;
-                constants.lastX = world.extent.width - 1.0f;
-                constants.lastY = world.extent.height - 1.0f;
-                constants.b = world.farthest / (world.farthest - world.nearest);
-                constants.a = constants.b * world.nearest;
-                constants.middle = p.depths->middle;
-                constants.range = p.depths->range;
-                constants.before = p.depths->before;
-                constants.after = p.depths->after;
-                constants.sharp = p.depths->sharp;
-                const VkDescriptorImageInfo source{ VK_NULL_HANDLE, world.view, VK_IMAGE_LAYOUT_GENERAL };
-                VkWriteDescriptorSet write{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-                write.dstSet = f.textures[i].set;
-                write.dstBinding = 1;
-                write.descriptorCount = 1;
-                write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-                write.pImageInfo = &source;
-                d.UpdateDescriptorSets(d.handle, 1, &write, 0, nullptr);
-            }
-            d.CmdBindPipeline(f.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, deep ? chain.deepPipeline : chain.pipeline);
-            d.CmdSetScissor(f.commands, 0, 1, &area);
-            d.CmdBindDescriptorSets(f.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, chain.layout, 0, 1, &f.textures[i].set, 0, nullptr);
-            d.CmdPushConstants(f.commands, chain.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof constants, &constants);
-            d.CmdDraw(f.commands, 3, 1, 0, 0);
+void show(Device& d, VkCommandBuffer commands, const Pen& pen, VkFramebuffer target, VkExtent2D extent, const Room& f, const std::vector<Picture>& pictures, size_t first, size_t end, const WorldDepth& world) {
+    if (first == end) return;
+    VkRenderPassBeginInfo pass{ VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+    pass.renderPass = pen.pass;
+    pass.framebuffer = target;
+    pass.renderArea.extent = extent;
+    d.CmdBeginRenderPass(commands, &pass, VK_SUBPASS_CONTENTS_INLINE);
+    const VkViewport viewport{ 0, 0, static_cast<float>(extent.width), static_cast<float>(extent.height), 0, 1 };
+    d.CmdSetViewport(commands, 0, 1, &viewport);
+    for (size_t i = first; i < end; ++i) {
+        const Picture& p = pictures[i];
+        const int32_t left = std::max(0, p.x), top = std::max(0, p.y);
+        const int32_t shown = p.depths ? p.panel->width / 2 : p.panel->width;
+        const int32_t right = std::min<int32_t>(p.x + shown, extent.width), bottom = std::min<int32_t>(p.y + p.panel->height, extent.height);
+        if (right <= left || bottom <= top) continue;
+        const VkRect2D area{ { left, top }, { static_cast<uint32_t>(right - left), static_cast<uint32_t>(bottom - top) } };
+        const bool deep = p.depths && world.view;
+        DeepConstants constants{ p.x, p.y, shown };
+        if (deep) {
+            constants.left = world.left;
+            constants.top = world.top;
+            constants.scaleX = world.extent.width / world.width;
+            constants.scaleY = world.extent.height / world.height;
+            constants.lastX = world.extent.width - 1.0f;
+            constants.lastY = world.extent.height - 1.0f;
+            constants.b = world.farthest / (world.farthest - world.nearest);
+            constants.a = constants.b * world.nearest;
+            constants.middle = p.depths->middle;
+            constants.range = p.depths->range;
+            constants.before = p.depths->before;
+            constants.after = p.depths->after;
+            constants.sharp = p.depths->sharp;
+            const VkDescriptorImageInfo source{ VK_NULL_HANDLE, world.view, VK_IMAGE_LAYOUT_GENERAL };
+            VkWriteDescriptorSet write{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+            write.dstSet = f.textures[i].set;
+            write.dstBinding = 1;
+            write.descriptorCount = 1;
+            write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+            write.pImageInfo = &source;
+            d.UpdateDescriptorSets(d.handle, 1, &write, 0, nullptr);
         }
-        d.CmdEndRenderPass(f.commands);
-    };
-    show(0, filmed);
-    if (shot) copyShot(d, f.commands, chain, chain.images[imageIndex], *shot);
-    show(filmed, pictures.size());
-    if (world.view) {
-        depth.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        depth.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-        d.CmdPipelineBarrier(f.commands, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, kDepthStages, 0, 0, nullptr, 0, nullptr, 1, &depth);
+        d.CmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, deep ? pen.deepPipeline : pen.pipeline);
+        d.CmdSetScissor(commands, 0, 1, &area);
+        d.CmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pen.layout, 0, 1, &f.textures[i].set, 0, nullptr);
+        d.CmdPushConstants(commands, pen.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof constants, &constants);
+        d.CmdDraw(commands, 3, 1, 0, 0);
     }
+    d.CmdEndRenderPass(commands);
+}
+
+VkSemaphore draw(Device& d, VkQueue queue, Swapchain& chain, uint32_t imageIndex, const std::vector<Picture>& pictures, size_t filmed, Shot* shot,
+    const WorldDepth& world, const VkPresentInfoKHR& present) {
+    TIMED("  draw");
+    Frame& f = chain.frames[imageIndex];
+    if (d.WaitForFences(d.handle, 1, &f.fence, VK_TRUE, 1000000000) != VK_SUCCESS) return VK_NULL_HANDLE;
+    VkCommandBufferBeginInfo begin{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (d.BeginCommandBuffer(f.commands, &begin) != VK_SUCCESS) return VK_NULL_HANDLE;
+    takeDepth(d, f.commands, world, true);
+    if (!upload(d, f.commands, f, textureFormat(chain.format), pictures)) {
+        chain.failed = true;
+        return VK_NULL_HANDLE;
+    }
+    show(d, f.commands, chain.pen, f.target, chain.extent, f, pictures, 0, filmed, world);
+    if (shot) copyShot(d, f.commands, chain, chain.images[imageIndex], *shot);
+    show(d, f.commands, chain.pen, f.target, chain.extent, f, pictures, filmed, pictures.size(), world);
+    takeDepth(d, f.commands, world, false);
     if (d.EndCommandBuffer(f.commands) != VK_SUCCESS) return VK_NULL_HANDLE;
 
     const std::vector<VkPipelineStageFlags> stages(present.waitSemaphoreCount, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT);
@@ -719,6 +838,11 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateImage(VkDevice device, const VkImageCreateI
         std::scoped_lock lock(d.depth.mutex);
         d.depth.images[*image] = { info->format, { info->extent.width, info->extent.height } };
     }
+    if (result == VK_SUCCESS && (info->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && info->samples == VK_SAMPLE_COUNT_1_BIT && info->imageType == VK_IMAGE_TYPE_2D
+        && info->arrayLayers == 1 && info->extent.width >= 640 && std::fabs(static_cast<float>(info->extent.width) / static_cast<float>(info->extent.height) - 16.0f / 9) < 0.02f) {
+        std::scoped_lock lock(d.under.mutex);
+        d.under.images[*image] = { VK_FORMAT_UNDEFINED, { info->extent.width, info->extent.height } };
+    }
     return result;
 }
 
@@ -732,11 +856,20 @@ VKAPI_ATTR void VKAPI_CALL DestroyImage(VkDevice device, VkImage image, const Vk
             d.depth.images.erase(it);
         }
         if (d.depth.drawnOn == image) d.depth.drawnOn = VK_NULL_HANDLE;
+        if (d.depth.world == image) d.depth.world = VK_NULL_HANDLE;
     }
-    if (ours) { // may still be read
-        d.DeviceWaitIdle(device);
-        d.DestroyImageView(device, ours, nullptr);
+    GamePicture picture;
+    {
+        std::scoped_lock lock(d.under.mutex);
+        if (const auto it = d.under.images.find(image); it != d.under.images.end()) {
+            picture = it->second;
+            d.under.images.erase(it);
+        }
     }
+    if (ours || picture.ours) d.DeviceWaitIdle(device); // may still be read
+    if (ours) d.DestroyImageView(device, ours, nullptr);
+    if (picture.target) d.DestroyFramebuffer(device, picture.target, nullptr);
+    if (picture.ours) d.DestroyImageView(device, picture.ours, nullptr);
     d.DestroyImage(device, image, allocator);
 }
 
@@ -747,6 +880,13 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateImageView(VkDevice device, const VkImageVie
         std::scoped_lock lock(d.depth.mutex);
         if (d.depth.images.contains(info->image)) d.depth.views[*view] = info->image;
     }
+    if (result == VK_SUCCESS) {
+        std::scoped_lock lock(d.under.mutex);
+        if (const auto picture = d.under.images.find(info->image); picture != d.under.images.end() && info->subresourceRange.baseMipLevel == 0) {
+            d.under.views[*view] = info->image;
+            if (picture->second.format == VK_FORMAT_UNDEFINED) picture->second.format = info->format;
+        }
+    }
     return result;
 }
 
@@ -755,6 +895,10 @@ VKAPI_ATTR void VKAPI_CALL DestroyImageView(VkDevice device, VkImageView view, c
     {
         std::scoped_lock lock(d.depth.mutex);
         d.depth.views.erase(view);
+    }
+    {
+        std::scoped_lock lock(d.under.mutex);
+        d.under.views.erase(view);
     }
     d.DestroyImageView(device, view, allocator);
 }
@@ -768,6 +912,10 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateFramebuffer(VkDevice device, const VkFrameb
             if (const auto view = d.depth.views.find(info->pAttachments[i]); view != d.depth.views.end()) d.depth.targets[*target] = view->second;
         }
     }
+    if (result == VK_SUCCESS && !(info->flags & VK_FRAMEBUFFER_CREATE_IMAGELESS_BIT) && info->attachmentCount == 1) {
+        std::scoped_lock lock(d.under.mutex);
+        if (const auto view = d.under.views.find(info->pAttachments[0]); view != d.under.views.end()) d.under.targets[*target] = view->second;
+    }
     return result;
 }
 
@@ -776,6 +924,10 @@ VKAPI_ATTR void VKAPI_CALL DestroyFramebuffer(VkDevice device, VkFramebuffer tar
     {
         std::scoped_lock lock(d.depth.mutex);
         d.depth.targets.erase(target);
+    }
+    {
+        std::scoped_lock lock(d.under.mutex);
+        d.under.targets.erase(target);
     }
     d.DestroyFramebuffer(device, target, allocator);
 }
@@ -789,6 +941,20 @@ VKAPI_ATTR void VKAPI_CALL CmdBeginRenderPass(VkCommandBuffer commands, const Vk
         d.depth.drawnOn = target != d.depth.targets.end() ? target->second : VK_NULL_HANDLE;
         d.depth.draws = 0;
     }
+    UnderInterface& under = d.under;
+    under.use(commands);
+    {
+        std::scoped_lock lock(under.mutex);
+        const auto target = under.targets.find(info->framebuffer);
+        under.on = target != under.targets.end() ? target->second : VK_NULL_HANDLE;
+    }
+    if (under.on) {
+        under.dynamic = false;
+        under.pass = *info;
+        under.pass.pNext = nullptr;
+        under.pass.clearValueCount = 0;
+        under.pass.pClearValues = nullptr;
+    }
     d.CmdBeginRenderPass(commands, info, contents);
 }
 
@@ -799,6 +965,27 @@ VKAPI_ATTR void VKAPI_CALL CmdBeginRenderingKHR(VkCommandBuffer commands, const 
         const auto view = info->pDepthAttachment ? d.depth.views.find(info->pDepthAttachment->imageView) : d.depth.views.end();
         d.depth.drawnOn = view != d.depth.views.end() ? view->second : VK_NULL_HANDLE;
         d.depth.draws = 0;
+    }
+    UnderInterface& under = d.under;
+    under.use(commands);
+    {
+        std::scoped_lock lock(under.mutex);
+        const auto view = info->colorAttachmentCount == 1 ? under.views.find(info->pColorAttachments[0].imageView) : under.views.end();
+        under.on = view != under.views.end() ? view->second : VK_NULL_HANDLE;
+    }
+    if (under.on) {
+        under.dynamic = true;
+        under.rendering = *info;
+        under.rendering.pNext = nullptr;
+        const auto keep = [](VkRenderingAttachmentInfo attachment) { // it goes on with what is there
+            attachment.pNext = nullptr;
+            attachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            return attachment;
+        };
+        under.colors.assign(1, keep(info->pColorAttachments[0]));
+        under.rendering.pColorAttachments = under.colors.data();
+        if (info->pDepthAttachment) under.depth = keep(*info->pDepthAttachment), under.rendering.pDepthAttachment = &under.depth;
+        if (info->pStencilAttachment) under.stencil = keep(*info->pStencilAttachment), under.rendering.pStencilAttachment = &under.stencil;
     }
     d.CmdBeginRenderingKHR(commands, info);
 }
@@ -822,39 +1009,272 @@ VKAPI_ATTR void VKAPI_CALL CmdEndRenderingKHR(VkCommandBuffer commands) {
     d.CmdEndRenderingKHR(commands);
 }
 
+DrawnAhead& s_ahead = *new DrawnAhead; // never destroyed: its thread uses it
+
+// What is around the drone: its shadow, itself, its beams. `across` and `screen`: the size of the game's picture, which is
+// at `left`, `top` on what is drawn on.
+void addWorld(std::vector<Placed>& out, const DroneView& view, bool showDrone, const std::vector<BeamView>& beams, int left, int top, int across, int screen, WorldDepth& world) {
+    world.left = static_cast<float>(left);
+    world.top = static_cast<float>(top);
+    world.width = static_cast<float>(across);
+    world.height = static_cast<float>(screen);
+    const auto add = [&](Placed block) {
+        if (block.panel.pixels.empty()) return;
+        block.x += left;
+        block.y += top;
+        out.push_back(std::move(block));
+    };
+    if (showDrone) {
+        add(drawDroneShadow(view, across, screen));
+        add(s_ahead.take(view, across, screen));
+    }
+    for (const BeamView& beam : beams) add(drawBeam(view, beam, across, screen));
+}
+Picture pictureOf(const Placed& placed) { return { &placed.panel, placed.x, placed.y, placed.deep ? &placed.depths : nullptr }; }
+
+WorldDepth worldDepth(Device& d);
+
+bool canBeDrawnOn(VkFormat format) {
+    return format == VK_FORMAT_R8G8B8A8_UNORM || format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || format == VK_FORMAT_A2R10G10B10_UNORM_PACK32 || isSrgb(format);
+}
+
+// Draws the drone on the game's last picture, where Cemu is about to draw the interface.
+void drawUnder(Device& d, VkCommandBuffer commands) {
+    TIMED("drawUnder");
+    UnderInterface& under = d.under;
+    under.done = true; // whatever happens, only once
+    if (under.failed) return;
+    GamePicture picture;
+    {
+        std::scoped_lock lock(under.mutex);
+        const auto it = under.images.find(under.on);
+        if (it == under.images.end()) return;
+        picture = it->second;
+    }
+    if (!canBeDrawnOn(picture.format)) return;
+    UnderInterface::Slot* slot = nullptr;
+    for (auto& s : under.slots) {
+        if (s.state == UnderInterface::State::Sent && d.WaitForFences(d.handle, 1, &s.fence, VK_TRUE, 0) == VK_SUCCESS) s.state = UnderInterface::State::Free;
+        if (s.state == UnderInterface::State::Free) slot = &s;
+    }
+    if (slot == nullptr) return;
+    // When the window turns colours into sRGB, the game's picture has them before that
+    const VkFormat textures = textureFormat(isSrgb(picture.format) ? picture.format : under.windowFormat);
+    if (under.format != picture.format || under.textures != textures) { // nothing is being drawn with the last one any more
+        d.DeviceWaitIdle(d.handle);
+        for (auto& s : under.slots) {
+            if (s.state == UnderInterface::State::Drawn) return;
+            destroyRoom(d, s);
+            s.state = UnderInterface::State::Free;
+        }
+        destroyPen(d, under.pen);
+        under.format = picture.format;
+        under.textures = textures;
+        bool ready = createPen(d, under.pen, picture.format, VK_IMAGE_LAYOUT_GENERAL, UnderInterface::kRooms, UnderInterface::kPictures);
+        for (auto& s : under.slots) ready = ready && createRoom(d, under.pen, s, UnderInterface::kPictures);
+        if (!ready) {
+            under.failed = true;
+            logLine("The drone can't be drawn under the game's interface, Vulkan refused");
+            return;
+        }
+        std::scoped_lock lock(under.mutex); // these were made for the last one
+        for (auto& [image, other] : under.images) {
+            if (other.target) d.DestroyFramebuffer(d.handle, other.target, nullptr);
+            other.target = VK_NULL_HANDLE;
+        }
+        logLine("The drone goes under the game's interface: picture of %ux%u, format %d", picture.extent.width, picture.extent.height, picture.format);
+    }
+    if (!picture.target || under.images[under.on].target == VK_NULL_HANDLE) {
+        std::scoped_lock lock(under.mutex);
+        GamePicture& kept = under.images[under.on];
+        if ((!kept.ours && !createView(d, under.on, kept.format, kept.ours)) || !createTarget(d, under.pen, kept.ours, kept.extent, kept.target)) {
+            under.failed = true;
+            return;
+        }
+        picture = kept;
+    }
+
+    DroneView view;
+    const bool showDrone = pollDrone(under.window, view, true);
+    std::vector<BeamView> beams;
+    pollBeams(view, beams); // from inside the drone too
+    under.drawn = true;
+    under.drone = showDrone;
+    if (!showDrone && beams.empty()) return;
+    WorldDepth world = view.alone ? WorldDepth{} : worldDepth(d);
+    world.nearest = view.nearest;
+    world.farthest = view.farthest;
+    std::vector<Placed> blocks;
+    addWorld(blocks, view, showDrone, beams, 0, 0, static_cast<int>(picture.extent.width), static_cast<int>(picture.extent.height), world);
+    if (DroneView next = view; showDrone && pollNextDrone(next)) s_ahead.start(next, static_cast<int>(picture.extent.width), static_cast<int>(picture.extent.height));
+    std::vector<Picture> pictures;
+    for (const Placed& block : blocks) if (pictures.size() < UnderInterface::kPictures) pictures.push_back(pictureOf(block));
+    if (pictures.empty()) return;
+
+    // Out of Cemu's pass, then back into it
+    under.dynamic ? d.CmdEndRenderingKHR(commands) : d.CmdEndRenderPass(commands);
+    constexpr VkAccessFlags kDrawn = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    const auto takePicture = [&] { takeGamePicture(d, commands, under.on, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, kDrawn); };
+    takePicture();
+    takeDepth(d, commands, world, true);
+    if (upload(d, commands, *slot, textures, pictures)) show(d, commands, under.pen, picture.target, picture.extent, *slot, pictures, 0, pictures.size(), world);
+    else under.failed = true;
+    slot->state = UnderInterface::State::Drawn;
+    takeDepth(d, commands, world, false);
+    takePicture();
+    under.dynamic ? d.CmdBeginRenderingKHR(commands, &under.rendering) : d.CmdBeginRenderPass(commands, &under.pass, VK_SUBPASS_CONTENTS_INLINE);
+    if (under.pipeline) d.CmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, under.pipeline);
+    for (const auto& s : under.sets) d.CmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, s.layout, s.first, s.sets.count, s.sets.values, s.offsets.count, s.offsets.values);
+    for (const auto& c : under.constants) d.CmdPushConstants(commands, c.layout, c.stages, c.offset, c.bytes.count, c.bytes.values);
+    if (under.hasViewport) d.CmdSetViewport(commands, 0, 1, &under.viewport);
+    if (under.hasScissor) d.CmdSetScissor(commands, 0, 1, &under.scissor);
+}
+
+// Cemu is about to draw something. The first on the last picture is the world, what comes next is the interface.
+void beforeDraw(Device& d, VkCommandBuffer commands) {
+    UnderInterface& under = d.under;
+    if (under.on == VK_NULL_HANDLE) return;
+    under.last = under.on;
+    if (under.on != under.shown || under.done) return;
+    constexpr uint32_t kSure = 4; // pictures
+    if (under.draws++ > 0 && under.same >= kSure && under.otherWindow > 100) drawUnder(d, commands);
+}
+
+// The picture is on its way to the window: the commands with the drone were sent too.
+void underShown(Device& d, VkQueue queue, VkSwapchainKHR window) {
+    UnderInterface& under = d.under;
+    {
+        std::scoped_lock lock(s_mutex);
+        if (const auto chain = d.swapchains.find(window); chain != d.swapchains.end()) under.windowFormat = chain->second.format;
+    }
+    for (auto& s : under.slots) {
+        if (s.state != UnderInterface::State::Drawn) continue;
+        d.ResetFences(d.handle, 1, &s.fence);
+        if (d.QueueSubmit(queue, 0, nullptr, s.fence) != VK_SUCCESS) { // signaled after everything before it
+            under.failed = true;
+            return;
+        }
+        s.state = UnderInterface::State::Sent;
+    }
+    under.otherWindow = window == under.window ? under.otherWindow + 1 : 0; // the GamePad's picture shown apart: which is which isn't known
+    under.window = window;
+    under.same = under.last != VK_NULL_HANDLE && under.last == under.shown ? under.same + 1 : 0;
+    under.shown = under.last;
+    under.last = VK_NULL_HANDLE;
+    under.draws = 0;
+    under.done = under.drawn = under.drone = false;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL BeginCommandBuffer(VkCommandBuffer commands, const VkCommandBufferBeginInfo* info) {
+    Device& d = quickFind(commands);
+    if (commands == d.under.commands) d.under.commands = VK_NULL_HANDLE; // starts afresh
+    return d.BeginCommandBuffer(commands, info);
+}
+
+VKAPI_ATTR void VKAPI_CALL CmdBindPipeline(VkCommandBuffer commands, VkPipelineBindPoint point, VkPipeline pipeline) {
+    Device& d = quickFind(commands);
+    if (point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+        d.under.use(commands);
+        d.under.pipeline = pipeline;
+    }
+    d.CmdBindPipeline(commands, point, pipeline);
+}
+
+VKAPI_ATTR void VKAPI_CALL CmdBindDescriptorSets(VkCommandBuffer commands, VkPipelineBindPoint point, VkPipelineLayout layout, uint32_t first, uint32_t count, const VkDescriptorSet* sets, uint32_t offsetCount, const uint32_t* offsets) {
+    Device& d = quickFind(commands);
+    if (point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+        d.under.use(commands);
+        auto& all = d.under.sets;
+        auto it = std::find_if(all.begin(), all.end(), [&](const auto& s) { return s.first == first; });
+        if (it == all.end()) it = all.emplace(all.end());
+        else if (it + 1 != all.end()) it = std::rotate(it, it + 1, all.end()); // the last one set, set last again
+        it = all.end() - 1;
+        it->layout = layout;
+        it->first = first;
+        it->sets.assign(sets, count);
+        it->offsets.assign(offsets, offsetCount);
+    }
+    d.CmdBindDescriptorSets(commands, point, layout, first, count, sets, offsetCount, offsets);
+}
+
+VKAPI_ATTR void VKAPI_CALL CmdPushConstants(VkCommandBuffer commands, VkPipelineLayout layout, VkShaderStageFlags stages, uint32_t offset, uint32_t size, const void* values) {
+    Device& d = quickFind(commands);
+    d.under.use(commands);
+    auto& all = d.under.constants;
+    auto it = std::find_if(all.begin(), all.end(), [&](const auto& c) { return c.offset == offset && c.stages == stages; });
+    if (it == all.end()) it = all.emplace(all.end());
+    else if (it + 1 != all.end()) std::rotate(it, it + 1, all.end());
+    it = all.end() - 1;
+    it->layout = layout;
+    it->stages = stages;
+    it->offset = offset;
+    it->bytes.assign(static_cast<const uint8_t*>(values), size);
+    d.CmdPushConstants(commands, layout, stages, offset, size, values);
+}
+
+VKAPI_ATTR void VKAPI_CALL CmdSetViewport(VkCommandBuffer commands, uint32_t first, uint32_t count, const VkViewport* viewports) {
+    Device& d = quickFind(commands);
+    if (first == 0 && count > 0) {
+        d.under.use(commands);
+        d.under.viewport = viewports[0];
+        d.under.hasViewport = true;
+    }
+    d.CmdSetViewport(commands, first, count, viewports);
+}
+
+VKAPI_ATTR void VKAPI_CALL CmdSetScissor(VkCommandBuffer commands, uint32_t first, uint32_t count, const VkRect2D* scissors) {
+    Device& d = quickFind(commands);
+    if (first == 0 && count > 0) {
+        d.under.use(commands);
+        d.under.scissor = scissors[0];
+        d.under.hasScissor = true;
+    }
+    d.CmdSetScissor(commands, first, count, scissors);
+}
+
 VKAPI_ATTR void VKAPI_CALL CmdDraw(VkCommandBuffer commands, uint32_t vertices, uint32_t instances, uint32_t firstVertex, uint32_t firstInstance) {
     Device& d = quickFind(commands);
     ++d.depth.draws;
+    beforeDraw(d, commands);
     d.CmdDraw(commands, vertices, instances, firstVertex, firstInstance);
 }
 
 VKAPI_ATTR void VKAPI_CALL CmdDrawIndexed(VkCommandBuffer commands, uint32_t indices, uint32_t instances, uint32_t firstIndex, int32_t offset, uint32_t firstInstance) {
     Device& d = quickFind(commands);
     ++d.depth.draws;
+    beforeDraw(d, commands);
     d.CmdDrawIndexed(commands, indices, instances, firstIndex, offset, firstInstance);
 }
 
 // Once per picture shown. The world is by far what takes the most drawing, among the depth pictures shaped like the screen.
+// Once found it stays the one, even in a small room where little is drawn, or when nothing new was: without it the drone
+// would be in front of everything.
 WorldDepth worldDepth(Device& d) {
-    constexpr uint32_t kLeastDraws = 100;
-    WorldDepth out;
+    constexpr uint32_t kSurelyWorld = 100;
     std::scoped_lock lock(d.depth.mutex);
-    DepthPicture* best = nullptr;
+    VkImage most = VK_NULL_HANDLE;
+    uint32_t draws = 0;
     for (auto& [image, picture] : d.depth.images) {
         const float shape = static_cast<float>(picture.extent.width) / static_cast<float>(std::max(1u, picture.extent.height));
-        if (picture.draws >= kLeastDraws && picture.extent.width >= 640 && std::fabs(shape - 16.0f / 9) < 0.02f && (!best || picture.draws > best->draws)) {
-            if (best) best->draws = 0;
-            best = &picture;
-            out.image = image;
-        } else {
-            picture.draws = 0;
+        if (picture.draws > draws && picture.extent.width >= 640 && std::fabs(shape - 16.0f / 9) < 0.02f) {
+            most = image;
+            draws = picture.draws;
         }
+        picture.draws = 0;
     }
-    if (!best) return {};
-    best->draws = 0;
-    if (!best->ours && !createView(d, out.image, best->format, best->ours, VK_IMAGE_ASPECT_DEPTH_BIT)) return {};
-    out.view = best->ours;
-    out.extent = best->extent;
+    auto found = d.depth.images.find(d.depth.world);
+    const auto twin = [&](const DepthPicture& a, const DepthPicture& b) { return a.format == b.format && a.extent.width == b.extent.width && a.extent.height == b.extent.height; };
+    if (draws >= kSurelyWorld || (draws >= 20 && found != d.depth.images.end() && twin(found->second, d.depth.images[most]))) {
+        d.depth.world = most;
+        found = d.depth.images.find(most);
+    }
+    if (found == d.depth.images.end()) return {};
+    DepthPicture& picture = found->second;
+    if (!picture.ours && !createView(d, found->first, picture.format, picture.ours, VK_IMAGE_ASPECT_DEPTH_BIT)) return {};
+    WorldDepth out;
+    out.image = found->first;
+    out.view = picture.ours;
+    out.extent = picture.extent;
     return out;
 }
 
@@ -911,13 +1331,22 @@ VKAPI_ATTR void VKAPI_CALL DestroySwapchainKHR(VkDevice device, VkSwapchainKHR s
 
 VKAPI_ATTR VkResult VKAPI_CALL QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* info) {
     const auto d = find(queue);
-    WorldDepth world = worldDepth(*d);
-    std::vector<Menu::Line> lines = pollMenu();
+    TIMED("Present");
+    WorldDepth world = [&] { TIMED("  worldDepth"); return worldDepth(*d); }();
+    MenuPicture menu = [&] { TIMED("  pollMenu"); return pollMenu(); }();
     HudData hud;
-    const bool showHud = pollHud(hud);
+    const bool showHud = [&] { TIMED("  pollHud"); return pollHud(hud); }();
     DroneView view;
-    const bool showDrone = pollDrone(view);
-    if (showDrone) {
+    std::vector<BeamView> beams;
+    bool showWorld = false;
+    if (!d->under.drawn) { // the first pictures, or something unusual: over the interface
+        showWorld = pollDrone(info->pSwapchains[0], view);
+        pollBeams(view, beams); // from inside the drone too
+    }
+    const bool underDrone = d->under.drone;
+    underShown(*d, queue, info->pSwapchains[0]);
+    const bool showBeam = !beams.empty();
+    if ((showWorld || showBeam) && !view.alone) {
         world.nearest = view.nearest;
         world.farthest = view.farthest;
     } else {
@@ -947,46 +1376,53 @@ VKAPI_ATTR VkResult VKAPI_CALL QueuePresentKHR(VkQueue queue, const VkPresentInf
                 const auto add = [&](Placed&& block) {
                     if (block.panel.pixels.empty()) return;
                     blocks.push_back(std::move(block));
-                    const Placed& placed = blocks.back();
-                    pictures.push_back({ &placed.panel, placed.x, placed.y, placed.deep ? &placed.depths : nullptr });
+                    pictures.push_back(pictureOf(blocks.back()));
                 };
-                if (showDrone) { // over the game's picture, which keeps its shape in the window
+                if (showWorld || showBeam) { // over the game's picture, which keeps its shape in the window
                     const int across = screen * 16 / 9;
-                    world.left = static_cast<float>((width - across) / 2);
-                    world.top = static_cast<float>((height - screen) / 2);
-                    world.width = static_cast<float>(across);
-                    world.height = static_cast<float>(screen);
-                    for (const auto& draw : { drawDroneShadow, drawDrone }) {
-                        Placed block = draw(view, across, screen);
-                        block.x += (width - across) / 2;
-                        block.y += (height - screen) / 2;
-                        add(std::move(block));
-                    }
+                    std::vector<Placed> around;
+                    addWorld(around, view, showWorld, beams, (width - across) / 2, (height - screen) / 2, across, screen, world);
+                    for (Placed& block : around) add(std::move(block));
                 }
-                if (AimData aim; pollAim(aim)) {
-                    const int across = screen * 16 / 9;
-                    Placed sight = paintAim(aim, across, screen);
+                const std::shared_ptr<const HudPainter::Blocks> display = showHud ? s_hud.show(hud, width, height) : nullptr;
+                size_t next = 0; // block of the display
+                const auto addBlock = [&] {
+                    const Shown& block = (*display)[next++];
+                    pictures.push_back({ block.panel.get(), block.x, block.y });
+                };
+                if (s_filmed == Filmed::Sticks && display && !display->empty() && hud.stickView != StickView::Off) addBlock(); // they come first
+                const size_t noDisplay = pictures.size();
+                const int across = screen * 16 / 9;
+                const auto addSight = [&](Placed sight) {
                     sight.x += (width - across) / 2;
                     sight.y += (height - screen) / 2;
                     add(std::move(sight));
-                }
-                if (showHud) {
-                    const auto now = std::chrono::steady_clock::now();
-                    const float passed = std::chrono::duration<float>(now - s_hudTime).count();
-                    s_hudTime = now;
-                    if (passed > 0.5f) s_hud.reset(); // it was away
-                    s_hud.update(hud, passed);
-                    for (Placed& block : s_hud.paint(width, height)) add(std::move(block));
-                }
-                if (!lines.empty()) {
-                    if (lines != s_lines || screen != s_paintedFor) {
-                        s_panel = paintPanel(lines, screen);
-                        s_lines = std::move(lines);
+                };
+                if (LockData locked; pollLock(locked)) addSight(paintLock(locked, across, screen));
+                if (AimData aim; pollAim(aim)) { TIMED("  aim"); addSight(paintAim(aim, across, screen)); }
+                while (display && next < display->size()) addBlock();
+                if (menu.keys) { // painted again when something is pressed
+                    const uint64_t look = menu.keys->look();
+                    if (look != s_mapLook || screen != s_paintedFor) {
+                        TIMED("  key map");
+                        s_map = paintKeyMap(*menu.keys, across, screen).panel;
+                        s_map.version = newVersion();
+                        s_mapLook = look;
                         s_paintedFor = screen;
+                        s_lines.clear();
                     }
-                    if (!s_panel.pixels.empty()) pictures.push_back({ &s_panel, showDrone ? screen / 27 : (width - s_panel.width) / 2, (height - s_panel.height) / 2 });
+                    if (!s_map.pixels.empty()) pictures.push_back({ &s_map, (width - s_map.width) / 2, (height - s_map.height) / 2 });
+                } else if (!menu.lines.empty()) {
+                    if (menu.lines != s_lines || screen != s_paintedFor) {
+                        s_panel = paintPanel(menu.lines, screen);
+                        s_panel.version = newVersion();
+                        s_lines = std::move(menu.lines);
+                        s_paintedFor = screen;
+                        s_mapLook = 0;
+                    }
+                    if (!s_panel.pixels.empty()) pictures.push_back({ &s_panel, showWorld || underDrone ? screen / 27 : (width - s_panel.width) / 2, (height - s_panel.height) / 2 });
                 }
-                const size_t filmed = pictures.size();
+                const size_t filmed = s_filmed == Filmed::Everything ? pictures.size() : noDisplay;
                 if (s_recorder.ready()) add(paintRecording(static_cast<int>(s_recorder.seconds()), width, height));
                 if (!pictures.empty() || shot) done = draw(*d, queue, c, info->pImageIndices[0], pictures, filmed, shot, world, *info);
             }
@@ -1028,6 +1464,13 @@ void overlay::deviceDestroyed(VkDevice device) {
             if (picture.ours) it->second->DestroyImageView(device, picture.ours, nullptr);
         }
         for (auto& [handle, chain] : it->second->swapchains) destroyFrames(*it->second, chain);
+        UnderInterface& under = it->second->under;
+        for (auto& [image, picture] : under.images) {
+            if (picture.target) it->second->DestroyFramebuffer(device, picture.target, nullptr);
+            if (picture.ours) it->second->DestroyImageView(device, picture.ours, nullptr);
+        }
+        for (auto& slot : under.slots) destroyRoom(*it->second, slot);
+        destroyPen(*it->second, under.pen);
         s_devices.erase(it);
     }
 }
@@ -1051,6 +1494,12 @@ PFN_vkVoidFunction overlay::replacement(const char* name) {
     REPLACE(CmdEndRenderingKHR)
     REPLACE(CmdDraw)
     REPLACE(CmdDrawIndexed)
+    REPLACE(BeginCommandBuffer)
+    REPLACE(CmdBindPipeline)
+    REPLACE(CmdBindDescriptorSets)
+    REPLACE(CmdPushConstants)
+    REPLACE(CmdSetViewport)
+    REPLACE(CmdSetScissor)
 #undef REPLACE
     return nullptr;
 }

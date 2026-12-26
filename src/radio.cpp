@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cwctype>
+#include <utility>
 
 namespace {
 constexpr uint16_t kDji = 0x2CA3;
@@ -84,8 +85,8 @@ void RadioMap::useDjiButtons(uint16_t vendor, uint16_t product) {
     constexpr struct { Action action; int button; } kButtons[] = {
         { Launch, 3 },                   // ARM, top right
         { TiltUp, 7 }, { TiltDown, 6 },  // left switch
-        { RoundBomb, 0 },                // C1
-        { CubeBomb, 1 },                 // at the back, bottom right
+        { UseRune, 0 },                  // C1
+        { NextRune, 1 },                 // at the back, bottom right
         { Recover, 2 } };                // top left
     for (const auto& usual : kButtons) {
         if (!switches[usual.action].used() && std::none_of(switches, switches + kActions, [&](const Switch& s) { return s.button == usual.button; })) {
@@ -119,6 +120,8 @@ bool RadioMap::load(const wchar_t* path) {
     if (_wfopen_s(&file, path, L"r") != 0) {
         return false;
     }
+    Switch found[32];
+    int saved = 0;
     char line[128];
     while (std::fgets(line, sizeof line, file)) {
         int i, index, inverted, button, axis, above, stays;
@@ -126,12 +129,14 @@ bool RadioMap::load(const wchar_t* path) {
         if (sscanf_s(line, "stick%d=%d %f %f %f %d", &i, &index, &low, &centre, &high, &inverted) == 6 && i >= 0 && i < kSticks
             && std::isfinite(low) && std::isfinite(centre) && std::isfinite(high)) {
             sticks[i] = { index, low, centre, high, inverted != 0 };
-        } else if (sscanf_s(line, "switch%d=%d %d %f %d %d", &i, &button, &axis, &threshold, &above, &stays) == 6 && i >= 0 && i < kActions
+        } else if (sscanf_s(line, "switch%d=%d %d %f %d %d", &i, &button, &axis, &threshold, &above, &stays) == 6 && i >= 0 && i < static_cast<int>(std::size(found))
             && button < 32 && axis < RadioState::kAxes && std::isfinite(threshold)) {
-            switches[i] = { button, axis, threshold, above != 0, stays != 0 };
+            found[i] = { button, axis, threshold, above != 0, stays != 0 };
+            saved = std::max(saved, i + 1);
         }
     }
     std::fclose(file);
+    for (int i = 0; i < saved; ++i) if (const int action = savedAction(saved, i); action >= 0) switches[action] = found[i];
     return complete();
 }
 
@@ -157,6 +162,13 @@ void RadioSetup::begin() {
     std::fill(m_high, m_high + RadioState::kAxes, -1.0f);
 }
 
+void RadioSetup::beginOne(const RadioMap& map, RadioMap::Action action) {
+    begin();
+    m_map = map;
+    m_only = action;
+    m_step = static_cast<Step>(static_cast<int>(Step::Launch) + action);
+}
+
 float RadioSetup::travel(int axis) const {
     // Switches jump from one end to the other: both ends are needed, that's enough for sticks too.
     return std::clamp(std::min(m_high[axis], -m_low[axis]) / 0.45f, 0.0f, 1.0f);
@@ -164,7 +176,7 @@ float RadioSetup::travel(int axis) const {
 
 bool RadioSetup::taken(int axis) const {
     return std::any_of(m_map.sticks, m_map.sticks + RadioMap::kSticks, [&](const auto& a) { return a.index == axis; })
-        || std::any_of(m_map.switches, m_map.switches + RadioMap::kActions, [&](const auto& s) { return s.axis == axis; });
+        || (m_only < 0 && std::any_of(m_map.switches, m_map.switches + RadioMap::kActions, [&](const auto& s) { return s.axis == axis; }));
 }
 
 // Both ends of one switch may tilt the camera, one way each.
@@ -174,14 +186,16 @@ bool RadioSetup::otherEnd(int axis, float value) const {
 }
 
 void RadioSetup::next() {
-    m_step = static_cast<Step>(static_cast<int>(m_step) + 1);
+    m_step = m_only >= 0 ? Step::Done : static_cast<Step>(static_cast<int>(m_step) + 1);
     m_started = false;
     m_found = -1;
     m_still = m_time = 0;
 }
 
 void RadioSetup::skip() {
-    if (canSkip()) next();
+    if (!canSkip()) return;
+    if (m_only >= 0) m_map.switches[m_only] = {};
+    next();
 }
 
 void RadioSetup::update(const RadioState& s, float dt) {
@@ -235,7 +249,7 @@ void RadioSetup::update(const RadioState& s, float dt) {
     if (m_found < 0) {
         const uint32_t fresh = s.buttons & ~m_start.buttons, gone = m_start.buttons & ~s.buttons;
         for (int i = 0; i < 32 && m_found < 0; ++i) {
-            const bool used = std::any_of(m_map.switches, m_map.switches + RadioMap::kActions, [&](const auto& w) { return w.button == i; });
+            const bool used = m_only < 0 && std::any_of(m_map.switches, m_map.switches + RadioMap::kActions, [&](const auto& w) { return w.button == i; });
             if (fresh >> i & 1 && !used) m_found = 100 + i;
         }
         for (int i = 0; i < RadioState::kAxes && m_found < 0; ++i) {
@@ -252,6 +266,7 @@ void RadioSetup::update(const RadioState& s, float dt) {
     }
     if (m_time > 1.2f) {
         RadioMap::Switch& w = m_map.switches[static_cast<int>(m_step) - static_cast<int>(Step::Launch)];
+        const RadioMap::Switch old = std::exchange(w, {});
         if (m_found >= 100) {
             w.button = m_found - 100;
         } else {
@@ -262,6 +277,12 @@ void RadioSetup::update(const RadioState& s, float dt) {
             w.above = m_peak > from;
         }
         w.stays = w.on(s);
+        if (m_only >= 0) { // whatever used it before gets the old one in exchange
+            for (int i = 0; i < RadioMap::kActions; ++i) {
+                RadioMap::Switch& other = m_map.switches[i];
+                if (i != m_only && other.used() && other.button == w.button && other.axis == w.axis && (w.axis < 0 || other.above == w.above)) other = old;
+            }
+        }
         next();
     }
 }

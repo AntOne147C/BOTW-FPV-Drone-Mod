@@ -142,14 +142,15 @@ static void testSetup(const char* directory) {
         Menu menu(settings);
         menu.key(Menu::Key::Toggle);
         menu.radio(fake.state, false, 0);
-        for (int i = 0; i < 6; ++i) menu.key(Menu::Key::Down);
-        menu.key(Menu::Key::Accept); // more settings
-        for (int i = 0; i < 20; ++i) {
-            bool found = false;
-            for (const auto& line : menu.lines()) found |= line.style == Menu::Style::Selected && line.label == L"FPV radio";
-            if (found) break;
-            menu.key(Menu::Key::Down);
-        }
+        const auto go = [&](const wchar_t* label) {
+            for (int i = 0; i < 32; ++i) {
+                for (const auto& line : menu.lines()) if (line.style == Menu::Style::Selected && line.label == label) return;
+                menu.key(Menu::Key::Down);
+            }
+        };
+        go(L"More settings");
+        menu.key(Menu::Key::Accept);
+        go(L"FPV radio");
         if (directory && &fake == fakes) saveBmp(paintPanel(menu.lines(), 1080), (std::string(directory) + "\\radio0.bmp").c_str());
         menu.key(Menu::Key::Accept);
         menu.key(Menu::Key::Accept); // sticks can't be skipped
@@ -170,11 +171,11 @@ static void testSetup(const char* directory) {
         wait(menu, fake.state, 0.3f);
         fake.state.buttons = 0;
         wait(menu, fake.state, 1.5f);
-        fake.state.buttons = 1 << 10; // round bomb
+        fake.state.buttons = 1 << 10; // the power
         wait(menu, fake.state, 0.3f);
         fake.state.buttons = 0;
         wait(menu, fake.state, 1.5f);
-        menu.key(Menu::Key::Accept); // cube bomb: none
+        menu.key(Menu::Key::Accept); // the next one: none
         wait(menu, fake.state, 0.1f);
         fake.state.axes[three] = 1; // tilt up
         wait(menu, fake.state, 1.5f);
@@ -189,6 +190,22 @@ static void testSetup(const char* directory) {
         wait(menu, fake.state, 0.3f);
         fake.state.buttons = 0;
         wait(menu, fake.state, 1.5f);
+        fake.state.buttons = 1 << 13; // ammunition
+        wait(menu, fake.state, 0.3f);
+        fake.state.buttons = 0;
+        wait(menu, fake.state, 1.5f);
+        fake.state.buttons = 1 << 14; // lock
+        wait(menu, fake.state, 0.3f);
+        fake.state.buttons = 0;
+        wait(menu, fake.state, 1.5f);
+        fake.state.buttons = 1 << 15; // magnet
+        wait(menu, fake.state, 0.3f);
+        fake.state.buttons = 0;
+        wait(menu, fake.state, 1.5f);
+        menu.key(Menu::Key::Accept); // interact: none
+        wait(menu, fake.state, 0.1f);
+        menu.key(Menu::Key::Accept); // map: none
+        wait(menu, fake.state, 0.1f);
         RadioMap map, read;
         const bool learnt = menu.takeRadio(map) && !menu.takeRadio(map) && map.complete();
         check(learnt, "the radio is learnt by moving its sticks");
@@ -200,8 +217,9 @@ static void testSetup(const char* directory) {
         check(right, "every stick does the right thing, both ways");
         check(map.switches[RadioMap::Launch].axis == free && map.switches[RadioMap::Launch].stays && map.switches[RadioMap::Mode].button == 4
             && !map.switches[RadioMap::Mode].stays && !map.switches[RadioMap::Recover].used() && map.switches[RadioMap::View].button == 9
-            && map.switches[RadioMap::RoundBomb].button == 10 && !map.switches[RadioMap::CubeBomb].used()
-            && map.switches[RadioMap::Laser].button == 12, "switches and buttons too");
+            && map.switches[RadioMap::UseRune].button == 10 && !map.switches[RadioMap::NextRune].used()
+            && map.switches[RadioMap::Laser].button == 12 && map.switches[RadioMap::NextShot].button == 13
+            && map.switches[RadioMap::Lock].button == 14 && map.switches[RadioMap::Magnet].button == 15 && !map.switches[RadioMap::Interact].used() && !map.switches[RadioMap::Map].used(), "switches and buttons too");
         const auto tilts = [&](float value) {
             fake.state.axes[three] = value;
             return (map.switches[RadioMap::TiltUp].on(fake.state) ? 1 : 0) - (map.switches[RadioMap::TiltDown].on(fake.state) ? 1 : 0);
@@ -244,6 +262,13 @@ static void testSetup(const char* directory) {
     }
     RadioMap bad;
     check(!bad.load(L"radio_test.ini") && same(bad.read(fakes[0].state), {}), "a damaged file does no harm");
+    if (_wfopen_s(&file, L"radio_test.ini", L"w") == 0) { // as v0.3.0 saved it
+        for (int i = 0; i < 13; ++i) std::fprintf(file, "switch%d=%d -1 0 1 0\n", i, i);
+        std::fclose(file);
+    }
+    RadioMap old;
+    old.load(L"radio_test.ini");
+    check(old.switches[RadioMap::NextShot].button == 10 && old.switches[RadioMap::Lock].button == 12 && !old.switches[RadioMap::Magnet].used(), "the switches of v0.3.0 keep what they did");
     _wremove(L"radio_test.ini");
 }
 

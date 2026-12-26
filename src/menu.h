@@ -6,9 +6,11 @@
 #include "settings.h"
 
 // The options menu, without anything about input devices or drawing.
+struct KeyMap;
+
 class Menu {
 public:
-    enum class Key { Up, Down, Left, Right, Accept, Back, Toggle };
+    enum class Key { Up, Down, Left, Right, Accept, Back, Toggle, Clear };
     enum class Style { Title, Status, Row, Selected, Text, Describe, Help };
     struct Line {
         Style style;
@@ -25,6 +27,14 @@ public:
     void key(Key key);
     // Raw sticks, on every read of the pad
     void sample(const Sticks& sticks);
+    // The page of the buttons and keys is shown: it has its own picture, and no lines.
+    bool mapping() const { return m_open && m_page == Page::Controls && !m_learning && !m_calibrating; }
+    KeyMap keyMap() const; // without what is pressed now
+    // A button or a key is being chosen: everything pressed goes to the two functions below.
+    bool choosing() const { return m_open && m_binding >= 0; }
+    bool learning() const { return m_open && m_learning; }
+    void padButton(uint32_t button);
+    void keyboardKey(int vk);
     // The FPV radio, on every picture. `ready` = its sticks are known.
     void radio(const RadioState& state, bool ready, float dt);
     // True once after its setup was completed
@@ -33,21 +43,34 @@ public:
     bool takeChanged();
 
     std::wstring status; // e.g. the current wind
+    int timeNow = -1, weatherNow = -1; // in the game, see Settings. -1 = not known
     bool noBetaflight = false; // it can't start
+    RadioMap radioMap;         // what the radio does now
     std::vector<Line> lines() const;
 
 private:
     enum class Item {
         // first page: what changes from one flight to the next
-        Drone, View, Mode, Collisions, Weather, Enemies, More,
+        Drone, View, Mode, Collisions, Weather, Time, Enemies, Interactions, Controls, More,
         // second page: set once
-        Flight, Speed, Camera, Tilt, Rate, Ramming, Effect, Display, Sounds, Link, Throttle, Radio, Calibrate, Reset
+        Flight, Speed, Camera, FieldOfView, Tilt, Rate, Ramming, Magnet, OnFoot, Powers, Weapons, BombPower, LaserPower, LaserShot, Volley, LightningPower, Effect, Display, StickView, FilmDisplay, Sounds, Link, Throttle, Radio, Calibrate, Reset
     };
+    enum class Page { First, More, Controls, Count };
+    int& selected() { return m_rows[static_cast<int>(m_page)]; }
+    void show(Page page) { m_page = page; selected() = 0; }
+    std::wstring press(RadioMap::Action action) const; // what to press for it
     std::vector<Item> items() const; // of the page being shown
     void change(Item item, int step);
     void accept(Item item);
     std::wstring value(Item item) const;
     std::wstring describe(Item item) const;
+    // The page of the buttons and keys. A binding is an action, or kActions + a key that flies.
+    std::vector<int> bindings() const; // its lines
+    void mapKey(Key key);
+    void choose(int binding);
+    void clear(int binding);
+    void chosen(const std::wstring& was, const std::wstring& now, int other);
+    std::wstring bound(int binding) const;
     void addRadioSetup(std::vector<Line>& out) const;
 
     Settings& m_settings;
@@ -60,7 +83,10 @@ private:
     RadioState m_radio;
     bool m_radioReady = false;
     bool m_done = false; // the calibration that just ended worked
-    bool m_more = false; // second page
-    int m_first = 0;     // selected line of the first page
-    int m_second = 0;
+    Page m_page = Page::First;
+    int m_rows[static_cast<int>(Page::Count)] = {}; // the selected line of each
+    bool m_weatherHeld = false; // the weather was locked as it was
+    int m_device = 0;    // of the page of the buttons and keys, a KeyMap::Device
+    int m_binding = -1;  // being chosen
+    std::wstring m_told; // what the last change did
 };

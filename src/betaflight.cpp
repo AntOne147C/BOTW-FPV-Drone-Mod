@@ -45,6 +45,7 @@ std::string utf8(const std::wstring& text) {
     return out;
 }
 
+bool turnedAlike(const Motion& a, const Motion& b) { return length(a.fwd - b.fwd) <= kSame && length(a.up - b.up) <= kSame; }
 Vec3 vec(const float v[3]) { return { v[0], v[1], v[2] }; }
 
 // Of axes right, up, back
@@ -188,7 +189,7 @@ float Betaflight::throttle(const Sticks& sticks, const Drone& drone, const Motio
     float out = stick < 0 ? hover + stick * (hover + 1) : hover + (1 - hover) * stick * (0.35f + 0.65f * stick);
     if (drone.mode == FlightMode::Angle) { // it holds its height there, leaning too. Acro is left to the player
         out = (out + 1) / std::sqrt(std::clamp(motion.up.y, 0.34f, 1.0f)) - 1;
-        out += std::clamp(motion.vel.y * -0.08f, -0.25f, 0.25f) * std::max(0.0f, 1 - std::fabs(stick) * 8);
+        out += std::clamp((drone.air.lift * 0.7f - motion.vel.y) * 0.08f, -0.25f, 0.25f) * std::max(0.0f, 1 - std::fabs(stick) * 8);
     }
     return std::clamp(out, -1.0f, 1.0f);
 }
@@ -203,7 +204,7 @@ void Betaflight::give(const Sticks& sticks, float throttle, bool level, bool arm
 void Betaflight::place(const Motion& motion, float throttle) {
     fpv_drone* drone = static_cast<fpv_drone*>(m_drone);
     bool pushed = false;
-    if (!m_placed || length(motion.fwd - m_last.fwd) > kSame || length(motion.up - m_last.up) > kSame) {
+    if (!m_placed || !turnedAlike(motion, m_last)) {
         float rotation[4];
         quaternion(motion.fwd, motion.up, rotation);
         // It still corrects what the last flight needed, and its motors will start from rest: it only
@@ -221,29 +222,82 @@ void Betaflight::place(const Motion& motion, float throttle) {
 }
 
 bool Betaflight::step(const Drone& drone, const Sticks& sticks, float dt, Motion& motion) {
+    const Airframe* const before = m_frame;
+    const bool ahead = takeAhead() && before == &drone.frame();
     if (!ready() || !choose(drone)) return false;
     configure(drone);
-    const float power = throttle(sticks, drone, motion);
-    place(motion, power);
-    give(sticks, power, drone.mode == FlightMode::Angle);
-    fpv_wind wind;
-    s_api.fpv_wind_defaults(&wind);
-    wind.velocity[0] = drone.air.wind.x;
-    wind.velocity[1] = drone.air.wind.y;
-    wind.velocity[2] = drone.air.wind.z;
-    wind.turbulence = 0; // the gusts and the shelter are already in it
-    wind.flags = FPV_WIND_NO_SHELTER;
-    s_api.fpv_wind_set(&wind);
-    if (!run(m_drone, dt)) {
+    Vec3 since; // what it was given since the step was worked out: a blow, a gust...
+    if (ahead && turnedAlike(m_order.from, motion)) {
+        since = motion.vel - m_order.from.vel;
+        m_owed = std::clamp(m_owed + dt - m_order.dt, -0.02f, 0.02f);
+    } else {
+        m_obeyed = obey(orderOf(drone, sticks, dt, motion));
+        m_owed = 0;
+    }
+    if (!m_obeyed) {
         m_log("Betaflight stopped flying: flags %08X %.90s %.200s", s_frame.flags, s_frame.arming_disable_text, s_api.fpv_last_error());
         m_state = State::Failed; // the mod's own flight model goes on
         return false;
     }
+    motion = m_last;
+    motion.vel = motion.vel + since;
+    return true;
+}
+
+Betaflight::Order Betaflight::orderOf(const Drone& drone, const Sticks& sticks, float dt, const Motion& motion) const {
+    return { sticks, throttle(sticks, drone, motion), drone.mode == FlightMode::Angle, drone.air.wind, dt, motion };
+}
+
+bool Betaflight::obey(const Order& order) {
+    place(order.from, order.power);
+    give(order.sticks, order.power, order.level);
+    fpv_wind wind;
+    s_api.fpv_wind_defaults(&wind);
+    wind.velocity[0] = order.wind.x;
+    wind.velocity[1] = order.wind.y;
+    wind.velocity[2] = order.wind.z;
+    wind.turbulence = 0; // the gusts and the shelter are already in it
+    wind.flags = FPV_WIND_NO_SHELTER;
+    s_api.fpv_wind_set(&wind);
+    if (!run(m_drone, order.dt)) return false;
+    Motion motion;
     axes(s_frame.rotation, motion.fwd, motion.up);
     motion.vel = vec(s_frame.velocity);
     motion.spin = vec(s_frame.angular_velocity);
-    motion.motors = 0;
     for (const fpv_motor_state& motor : s_frame.motors) motion.motors += std::clamp(motor.command, 0.0f, 1.0f) / 4;
     m_last = motion;
+    return true;
+}
+
+void Betaflight::prepare(const Drone& drone, const Sticks& sticks, float dt, const Motion& motion) {
+    // Only an ordinary step: what takes longer, like being placed, is for step()
+    if (!ready() || m_frame != &drone.frame() || !m_drone || !m_placed || !turnedAlike(motion, m_last)) return;
+    std::scoped_lock lock(m_mutex);
+    if (m_ahead != Ahead::None) return;
+    if (!m_working) std::thread(&Betaflight::work, this).detach(); // for as long as the game runs
+    m_working = true;
+    m_order = orderOf(drone, sticks, std::clamp(dt + m_owed, 0.001f, 0.05f), motion);
+    m_ahead = Ahead::Asked;
+    m_changed.notify_all();
+}
+
+void Betaflight::work() {
+    std::unique_lock lock(m_mutex);
+    for (;;) {
+        m_changed.wait(lock, [&] { return m_ahead == Ahead::Asked; });
+        lock.unlock();
+        const bool obeyed = obey(m_order);
+        lock.lock();
+        m_obeyed = obeyed;
+        m_ahead = Ahead::Done;
+        m_changed.notify_all();
+    }
+}
+
+bool Betaflight::takeAhead() {
+    std::unique_lock lock(m_mutex);
+    if (m_ahead == Ahead::None) return false;
+    m_changed.wait(lock, [&] { return m_ahead == Ahead::Done; });
+    m_ahead = Ahead::None;
     return true;
 }

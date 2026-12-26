@@ -40,11 +40,13 @@ extern uint8_t* memoryBase;
 
 // Game memory is big-endian.
 inline uint32_t readU32(uint32_t address) {
+    if (address < 0x1000000) return 0; // nothing of the game is there: a field of something that doesn't exist
     uint32_t v;
     std::memcpy(&v, memoryBase + address, 4);
     return _byteswap_ulong(v);
 }
 inline void writeU32(uint32_t address, uint32_t value) {
+    if (address < 0x1000000) return;
     value = _byteswap_ulong(value);
     std::memcpy(memoryBase + address, &value, 4);
 }
@@ -67,6 +69,11 @@ inline void writeVec3(uint32_t address, Vec3 v) {
     writeFloat(address + 4, v.y);
     writeFloat(address + 8, v.z);
 }
+// Where the MEM2 area ends. The community's "Extended Memory" graphic pack makes it bigger, once the game is being loaded.
+extern uint32_t memoryEnd;
+void findMemoryEnd();
+inline bool extendedMemory() { return memoryEnd > 0x50000000; }
+inline bool isGameText(uint32_t address) { return address >= 0x10000000 && address < memoryEnd; }
 // Game objects live in the MEM2 area; anything else is a null or garbage pointer.
-inline bool isHeapPointer(uint32_t address) { return address >= 0x10000000 && address < 0x50000000 && (address & 3) == 0; }
+inline bool isHeapPointer(uint32_t address) { return isGameText(address) && (address & 3) == 0; }
 }

@@ -26,9 +26,13 @@ $drones = @(
         Drop = { param($i) $i.Name -match 'Circle\.00[2-5]/' } # discs with a picture of blades: the mod draws real ones
         Rotors = @(@(-3.47, -2.22), @(-3.47, 3.18), @(3.47, -2.22), @(3.47, 3.18)); Height = 0.93; Reach = 1
         Turns = { param($i) $false }; Blade = 1 }
+    @{ Name = 'mada'; File = 'Mada3D_V4'; Turn = 180; Scale = 0.13; Centre = @(-0.012, 0.044, -0.380); Triangles = 12000; Gamma = 0.8
+        Rotors = @(); Holes = $true; Gather = 0.0011 }
 )
 foreach ($d in $drones) {
     if ($Only -and $d.Name -notin $Only) { continue }
+    if ($d.Holes -and -not (Test-Path (Join-Path $From "$($d.File).glb"))) { continue }
+    [ModelImporter]::Holes = [bool]$d.Holes
     $model = New-Object ModelImporter (Join-Path $From "$($d.File).glb")
     if ($d.Drop) { foreach ($i in $model.Islands) { if (& $d.Drop $i) { $i.Removed = $true } } }
     $ways = @()
@@ -45,7 +49,9 @@ foreach ($d in $drones) {
     $model.ApplyIslands()
     if ($d.Gamma) { $model.Brighten($d.Gamma) }
     $model.Place((New-Object V3 $d.Centre), $d.Turn, $d.Scale)
+    if ($d.Holes) { $model.FillHoles() }
     $all = $model.Tris.Count
+    if ($d.Gather) { $model.Gather($d.Gather) }
     $hidden = $model.RemoveHidden(90, 1400)
     $model.Simplify($d.Triangles)
     $saved = $model.Save((Join-Path $to "$($d.Name).mesh"), $ways)

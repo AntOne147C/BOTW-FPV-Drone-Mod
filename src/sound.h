@@ -3,7 +3,7 @@
 #include <mutex>
 #include <vector>
 
-// The sounds of the drone, computed here: no recording to ship. Only the laser prefers those of the player's own game.
+// The sounds of the drone, computed here: no recording to ship. Only the laser and the lock prefer those of the player's own game.
 
 enum class Cue {
     TakeOff, Landing,
@@ -13,6 +13,9 @@ enum class Cue {
     LaserCharge, LaserShot,
     Tilt, Switch,     // small clicks of the settings changed in flight
     RecordStart, RecordStop,
+    LockOn,           // on an enemy
+    MagnetOn, MagnetCatch, MagnetOff,
+    Secret,
     Warning,
 };
 

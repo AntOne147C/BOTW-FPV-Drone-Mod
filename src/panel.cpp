@@ -1,5 +1,7 @@
 #include "panel.h"
 
+#include <atomic>
+
 #include <windows.h>
 
 #include <algorithm>
@@ -16,18 +18,26 @@ void fill(HDC dc, RECT area, COLORREF color) {
 }
 }
 
+uint64_t newVersion() {
+    static std::atomic<uint64_t> last = 0;
+    return ++last;
+}
+
 Panel paintPanel(const std::vector<Menu::Line>& lines, int screenHeight) {
-    const int unit = std::clamp(screenHeight / 27, 16, 80); // height of a row
-    const int margin = unit;
-    Panel panel;
-    panel.width = unit * 19;
+    int unit = std::clamp(screenHeight / 27, 16, 80); // height of a row
     const auto heightOf = [&](Menu::Style style) {
         return style == Menu::Style::Title ? unit * 3 / 2 : style == Menu::Style::Describe ? unit * 9 / 4 : unit;
     };
-    panel.height = margin;
-    for (const Menu::Line& line : lines) {
-        panel.height += heightOf(line.style);
-    }
+    const auto total = [&] {
+        int height = unit;
+        for (const Menu::Line& line : lines) height += heightOf(line.style);
+        return height;
+    };
+    while (total() > screenHeight && unit > 10) --unit; // long pages are smaller
+    const int margin = unit;
+    Panel panel;
+    panel.width = unit * 19;
+    panel.height = total();
 
     BITMAPINFO info{};
     info.bmiHeader.biSize = sizeof info.bmiHeader;

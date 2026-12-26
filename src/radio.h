@@ -26,7 +26,7 @@ bool gamePad(uint16_t vendor);
 
 struct RadioMap {
     enum Stick { Throttle, Yaw, Pitch, Roll, kSticks };
-    enum Action { Launch, Mode, Recover, View, RoundBomb, CubeBomb, TiltUp, TiltDown, Record, Laser, kActions }; // saved in this order
+    enum Action { Launch, Mode, Recover, View, UseRune, NextRune, TiltUp, TiltDown, Record, Laser, NextShot, Lock, Magnet, Interact, Map, kActions }; // saved in this order
     struct Axis {
         int index = -1;
         float low = -1, centre = 0, high = 1;
@@ -54,12 +54,20 @@ struct RadioMap {
     bool save(const wchar_t* path) const;
 };
 
+// Actions are saved by number. v0.3.0 had 13 of them, with the lightning between the ammunition and the lock.
+// `saved`: how many the file has. -1 when it isn't an action any more.
+inline int savedAction(int saved, int i) {
+    if (saved == 13 && i >= 11) return i == 12 ? RadioMap::Lock : -1;
+    return i >= 0 && i < RadioMap::kActions ? i : -1;
+}
+
 // Learns which axis is which by asking to move them one by one.
 class RadioSetup {
 public:
-    enum class Step { Range, Throttle, Yaw, Pitch, Roll, Launch, Mode, Recover, View, RoundBomb, CubeBomb, TiltUp, TiltDown, Record, Laser, Done };
+    enum class Step { Range, Throttle, Yaw, Pitch, Roll, Launch, Mode, Recover, View, UseRune, NextRune, TiltUp, TiltDown, Record, Laser, NextShot, Lock, Magnet, Interact, Map, Done };
 
     void begin();
+    void beginOne(const RadioMap& map, RadioMap::Action action); // only this switch, the rest stays
     void update(const RadioState& s, float dt);
     void skip(); // a switch that isn't wanted
     Step step() const { return m_step; }
@@ -80,6 +88,7 @@ private:
     float m_still = 0;  // seconds without movement
     int m_found = -1;   // axis or 100 + button being watched
     float m_peak = 0, m_time = 0;
+    int m_only = -1;    // the only switch being chosen
     float m_middle = 0; // where the switch for the tilt was before going up
 };
 
@@ -91,6 +100,7 @@ public:
     // The next update only looks where the switches are.
     void forget() { m_known = false; }
     Wish wish(RadioMap::Action a) const { return m_wish[a]; }
+    bool on(RadioMap::Action a) const { return m_on[a]; }
     // Still on, since it was seen being pressed or flipped
     bool held(RadioMap::Action a) const { return m_held[a]; }
 

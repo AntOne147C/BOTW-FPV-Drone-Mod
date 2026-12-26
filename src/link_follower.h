@@ -20,31 +20,65 @@ public:
     static constexpr int kSolidFrames = 10;        // ground seen that many frames in a row: it is loaded
     static constexpr float kReturnTimeout = 10.0f; // game time, loading screens don't count
 
+    // The drone acts for him: he stays right under it, and there when it lands. Else he goes back to his place.
+    bool rides = false;
+    static constexpr float kRideDistance = 0.45f, kRideHigh = 12.0f, kReach = 6.0f, kStep = 2.5f; // horizontal, near the ground and above kReach
+    // With that, he still stays at his place, seen, until the drone needs him or goes too far. Then he goes back to it.
+    bool waits = false;
+    static constexpr float kNeeded = 0.4f, kIdle = 2.0f; // s, something to use is in front of the drone, then nothing any more
+    static constexpr float kLeft = 8.0f, kBeside = 4.0f, kClose = 5.0f; // m, the drone is that close to what it came for
+    bool called = false; // he is needed now, wherever the drone is
+    bool hangs = false; // there is no ground at what he goes to: he is held right there, in the air
+    float slack = 0, climb = 0; // m, how far from there he may be, and above it: he climbs a wall by himself
+
     void takeOff(Vec3 home) {
         *this = {};
         m_home = home;
     }
 
+    // The drone has been somewhere else than above him.
+    bool left(Vec3 drone) { return m_left = m_left || std::hypot(drone.x - m_home.x, drone.z - m_home.z) > kLeft; }
+
+    // The drone is still using something.
+    void need() { m_idle = 0; }
+
     // An enemy noticed the drone.
     void hunted() { m_hunt = kHuntTime; }
 
     // One frame of flight, after the drone's own step. Link stays visible at his place as long as he can.
-    void beginStep(Vec3 link, Vec3 drone, float dt) {
-        const float maxDistance = m_hunt > 0 ? kNearDistance : kMaxDistance;
+    // before: `drone` is the place in front of something to use, maybe on a ledge high above him
+    void beginStep(Vec3 link, Vec3 drone, float dt, bool before = false) {
+        const float free = m_hunt > 0 ? kNearDistance : kMaxDistance;
+        m_needed = before ? m_needed + dt : 0;
+        m_idle = before || called ? 0 : m_idle + dt;
+        const bool stays = waits && !called && (m_away ? m_idle > kIdle && length(drone - m_home) < free * kHomeShare : m_needed < kNeeded);
+        const bool near_ = rides && !stays;
+        before = before && !stays;
+        m_hanging = before && hangs;
+        const bool under = before && drone.y - link.y > kStep;
+        const float maxDistance = near_ && before ? kRideDistance : near_ ? (drone.y - link.y < kReach ? kRideDistance : kRideHigh) : free;
         m_hunt -= dt;
         m_wait -= dt;
         m_probe = Probe::None;
         m_moving = false;
+        if (m_hanging) {
+            m_target = drone;
+            const Vec3 off = link - drone;
+            m_moving = length({ off.x, 0, off.z }) > slack || off.y < -slack || off.y > slack + climb;
+            m_away = true;
+            m_wait = 0;
+            return;
+        }
         if (m_wait > 0) return;
-        if (m_away && length(drone - m_home) < maxDistance * kHomeShare) {
+        if (m_away && !near_ && length(drone - m_home) < maxDistance * kHomeShare) {
             m_probe = Probe::Home;
-        } else if (std::hypot(drone.x - link.x, drone.z - link.z) > maxDistance) {
+        } else if (under || std::hypot(drone.x - link.x, drone.z - link.z) > maxDistance) {
             m_probe = Probe::Below;
             m_from = drone;
         } else {
             return;
         }
-        m_wait = kCooldown;
+        m_wait = under ? 0.5f : near_ ? 0.08f : kCooldown; // there may be no ground up there
     }
 
     // End of a flight during which Link was moved: he and the camera travel back together, so the game
@@ -107,6 +141,7 @@ public:
 
     // Link isn't where the player left him: he must be hidden and protected.
     bool away() const { return m_away; }
+    bool hanging() const { return m_hanging && !m_returning; }
     bool returning() const { return m_returning; }
     Vec3 home() const { return m_home; }
     Vec3 travelPosition() const { return m_travel; }
@@ -115,8 +150,8 @@ private:
     enum class Probe { None, Below, Home };
 
     Vec3 m_home, m_from, m_target, m_travel;
-    float m_wait = 0, m_held = 0, m_hunt = 0;
+    float m_wait = 0, m_held = 0, m_hunt = 0, m_needed = 0, m_idle = 0;
     int m_solid = 0;
     Probe m_probe = Probe::None;
-    bool m_moving = false, m_away = false, m_returning = false;
+    bool m_moving = false, m_away = false, m_returning = false, m_left = false, m_hanging = false;
 };

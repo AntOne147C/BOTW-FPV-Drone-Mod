@@ -46,6 +46,7 @@ constexpr float kTumbleLag = 0.9f;             // s, how long a spin lasts witho
 constexpr float kRegain = 0.6f;                // s, control comes back progressively
 constexpr float kLostPower = 0.85f;
 
+constexpr float kSurgeTime = 1.4f;             // s, how long lightning keeps throwing it
 constexpr float kSubstep = 0.002f;
 constexpr int kMaxIterations = 3;
 constexpr float kNormalOffset = 0.05f;         // spacing of the extra rays used to find a surface normal
@@ -83,7 +84,7 @@ void Drone::spawn(const DronePose& view) {
 void Drone::recover() {
     m_pose.fwd = normalize({ m_pose.fwd.x, 0, m_pose.fwd.z }, { 0, 0, -1 });
     m_pose.up = { 0, 1, 0 };
-    m_vel = {};
+    m_vel = m_surge = {};
     m_motors = hoverPower(*m_frame);
     m_ratePitch = m_rateRoll = m_rateYaw = 0;
     m_stunned = 0;
@@ -144,7 +145,7 @@ void Drone::integrate(const Sticks& in, float dt) {
             const Vec3 ahead = normalize({ m_pose.fwd.x, 0, m_pose.fwd.z }, { 0, 0, -1 }), side = cross(ahead, { 0, 1, 0 });
             const Vec3 asked = (ahead * in.pitch + side * in.roll) * (m_frame->topSpeed * speed / std::max(1.0f, std::hypot(in.pitch, in.roll)));
             const Vec3 resistance = airResistance();
-            const float rise = (in.throttle > 0 ? m_frame->climb : m_frame->descent) * in.throttle * speed;
+            const float rise = (in.throttle > 0 ? m_frame->climb : m_frame->descent) * in.throttle * speed + air.lift * 0.7f;
             const float lift = kGravity + (rise - m_vel.y) * kAssistedClimb - resistance.y;
             Vec3 lean = (Vec3{ asked.x - m_vel.x, 0, asked.z - m_vel.z } * kAssistedBrake - resistance) * (1 / std::max(lift, 0.5f * kGravity));
             lean.y = 0;
@@ -203,14 +204,21 @@ bool Drone::letPilotFly(const Sticks& sticks, float dt) {
     return true;
 }
 
+void Drone::prepare(const Sticks& sticks, float dt) {
+    if (pilot && !m_frame->assisted && m_stunned <= 0 && dt > 0) pilot->prepare(*this, sticks, dt, { m_pose.fwd, m_pose.up, m_vel - m_surge, spin(), m_motors });
+}
+
 void Drone::beginStep(const Sticks& sticks, float dt) {
     m_impact = 0;
     const int steps = std::max(1, static_cast<int>(std::ceil(dt / kSubstep)));
     const Vec3 before = m_vel;
+    m_vel = m_vel - m_surge;
     m_piloted = letPilotFly(sticks, dt);
     for (int i = 0; i < steps && !m_piloted; ++i) {
         integrate(sticks, dt / steps);
     }
+    m_surge = length(m_surge) > 0.5f ? m_surge * std::exp(-dt / kSurgeTime) : Vec3{};
+    m_vel = m_vel + m_surge;
     if (!isFinite(m_vel) || !isFinite(m_pose.fwd) || !isFinite(m_pose.up)) {
         m_pose.fwd = { 0, 0, -1 };
         recover();
@@ -400,11 +408,22 @@ void Drone::strike(Vec3 push, Vec3 at) {
     }
     push = push * std::clamp(std::sqrt(0.65f / m_frame->mass), 0.8f, 1.7f); // a lighter one goes further
     m_vel = m_vel * 0.3f + push;
+    m_surge = m_surge * 0.3f;
     // Never hit exactly in the middle: it always spins a bit.
     const Vec3 lever = at + m_pose.up * 0.05f;
     const Vec3 arm = lever * std::min(1.0f, 0.13f / std::max(length(lever), 1e-4f));
     setSpin(spin() + cross(arm, push) * (1 / kInertia), kStrikeSpin);
     m_stunned = std::max(m_stunned, 0.9f + 0.9f * std::min(1.0f, length(push) / 20));
+}
+
+void Drone::bolt(float boost) {
+    const Vec3 ahead = normalize({ m_pose.fwd.x, 0, m_pose.fwd.z }, { 0, 0, -1 });
+    // What it had sideways or backwards is lost.
+    m_surge = ahead * boost + Vec3{ 0, std::min(boost * 0.08f, 8.0f), 0 };
+    m_vel = ahead * std::max(0.0f, dot(m_vel, ahead)) + Vec3{ 0, std::clamp(m_vel.y, -5.0f, 5.0f), 0 } + m_surge;
+    m_motors = 1;
+    m_rateRoll += 7; // it shakes the frame, but the flight controller copes
+    m_ratePitch -= 2;
 }
 
 void Drone::applyContact(Vec3 normal, bool bounce) {
@@ -413,6 +432,7 @@ void Drone::applyContact(Vec3 normal, bool bounce) {
         return;
     }
     m_impact = std::max(m_impact, into);
+    m_surge = (m_surge + normal * std::max(0.0f, -dot(m_surge, normal))) * (into > kCrashSpeed ? 0.3f : 1.0f);
     if (realistic) {
         crash(normal, bounce);
         return;
@@ -445,8 +465,8 @@ bool Drone::keepInside(const FlightArea& area) {
     const Vec3 inside = area.clamp(m_pose.pos);
     const bool heldX = inside.x != m_pose.pos.x;
     const bool heldZ = inside.z != m_pose.pos.z;
-    if (heldX) m_vel.x = 0;
-    if (heldZ) m_vel.z = 0;
+    if (heldX) m_vel.x = m_surge.x = 0;
+    if (heldZ) m_vel.z = m_surge.z = 0;
     m_pose.pos = inside;
     return heldX || heldZ;
 }
